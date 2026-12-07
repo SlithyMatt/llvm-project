@@ -631,6 +631,7 @@ set(LLVM_ALL_EXPERIMENTAL_TARGETS
   CSKY
   DirectX
   M68k
+  R88
   Xtensa
 )
 

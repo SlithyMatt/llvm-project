@@ -1,0 +1,18 @@
+// Rocket88 relocations: docs/ELF.md in
+// https://github.com/SlithyMatt/r88-backends (ELF v0, frozen).
+
+#ifndef ELF_RELOC
+#error "ELF_RELOC must be defined"
+#endif
+
+ELF_RELOC(R_R88_NONE,      0)
+ELF_RELOC(R_R88_8,         1)
+ELF_RELOC(R_R88_16,        2)
+ELF_RELOC(R_R88_CALL16,    3)
+ELF_RELOC(R_R88_LO8,       4)
+ELF_RELOC(R_R88_HI8,       5)
+ELF_RELOC(R_R88_PCREL8,    6)
+ELF_RELOC(R_R88_32,        7)
+ELF_RELOC(R_R88_PAGE16,    8)
+ELF_RELOC(R_R88_PAGE_LO8,  9)
+ELF_RELOC(R_R88_PAGE_HI8,  10)

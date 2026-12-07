@@ -325,6 +325,9 @@ enum {
   EM_VE = 251,            // NEC SX-Aurora VE
   EM_CSKY = 252,          // C-SKY 32-bit processor
   EM_LOONGARCH = 258,     // LoongArch
+  // Not registered: the range unofficial ports use, like EM_MOXIE_OLD
+  // (r88-backends docs/ELF.md).
+  EM_R88 = 0x5288, // Rocket88
 };
 
 // Object file classes.
@@ -1035,6 +1038,19 @@ enum : unsigned {
 // ELF Relocation types for MSP430
 enum {
 #include "ELFRelocs/MSP430.def"
+};
+
+// Rocket88 e_flags (r88-backends docs/ELF.md)
+enum : unsigned {
+  EF_R88_ISA_EXT_MASK = 0x000000ff,  // ISA extensions the object needs
+  EF_R88_RESERVED_MASK = 0x00ffff00,
+  EF_R88_ABI_MASK = 0xff000000,      // ABI version, 0 for v0
+  EF_R88_ABI_SHIFT = 24,
+};
+
+// ELF Relocation types for Rocket88
+enum {
+#include "ELFRelocs/R88.def"
 };
 
 // ELF Relocation type for VE.
