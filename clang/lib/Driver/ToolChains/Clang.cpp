@@ -1233,6 +1233,7 @@ static bool isSignedCharDefault(const llvm::Triple &Triple) {
   case llvm::Triple::csky:
   case llvm::Triple::hexagon:
   case llvm::Triple::msp430:
+  case llvm::Triple::r88:
   case llvm::Triple::ppcle:
   case llvm::Triple::ppc64le:
   case llvm::Triple::riscv32:
@@ -8501,6 +8502,7 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
                    (TC.getTriple().isOSBinFormatELF() ||
                     TC.getTriple().isOSBinFormatCOFF()) &&
                        !TC.getTriple().isPS4() && !TC.getTriple().isVE() &&
+                       TC.getTriple().getArch() != llvm::Triple::r88 &&
                        !TC.getTriple().isOSNetBSD() &&
                        !Distro(D.getVFS(), TC.getTriple()).IsGentoo() &&
                        !TC.getTriple().isAndroid() && TC.useIntegratedAs()))

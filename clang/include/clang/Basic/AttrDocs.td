@@ -3310,6 +3310,16 @@ Interrupt handler functions defined with the signal attribute do not re-enable i
 }];
 }
 
+def R88BankDocs : Documentation {
+  let Category = DocCatFunction;
+  let Content = [{
+On the Rocket88, ``__attribute__((fixed))`` keeps a function in the main code
+bank, and ``__attribute__((bank(P)))`` puts it in code bank *P*. The linker
+normally decides where each function goes; these override it. They only name
+the function's section, ``.text.fixed.<name>`` or ``.text.bank<P>.<name>``.
+}];
+}
+
 def TargetDocs : Documentation {
   let Category = DocCatFunction;
   let Content = [{

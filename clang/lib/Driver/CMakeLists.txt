@@ -80,6 +80,7 @@ add_clang_library(clangDriver
   ToolChains/MipsLinux.cpp
   ToolChains/MinGW.cpp
   ToolChains/MSP430.cpp
+  ToolChains/R88.cpp
   ToolChains/MSVC.cpp
   ToolChains/NetBSD.cpp
   ToolChains/OHOS.cpp

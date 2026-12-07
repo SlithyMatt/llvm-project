@@ -1469,13 +1469,17 @@ static llvm::Value *CoerceIntOrPtrToIntOrPtr(llvm::Value *Val, llvm::Type *Ty,
     if (isa<llvm::PointerType>(Ty))
       return CGF.Builder.CreateBitCast(Val, Ty, "coerce.val");
 
-    // Convert the pointer to an integer so we can play with its width.
-    Val = CGF.Builder.CreatePtrToInt(Val, CGF.IntPtrTy, "coerce.val.pi");
+    // Convert the pointer to an integer so we can play with its width. The
+    // integer is as wide as pointers in its address space, which may not be
+    // the default's.
+    Val = CGF.Builder.CreatePtrToInt(
+        Val, CGF.CGM.getDataLayout().getIntPtrType(Val->getType()),
+        "coerce.val.pi");
   }
 
   llvm::Type *DestIntTy = Ty;
   if (isa<llvm::PointerType>(DestIntTy))
-    DestIntTy = CGF.IntPtrTy;
+    DestIntTy = CGF.CGM.getDataLayout().getIntPtrType(Ty);
 
   if (Val->getType() != DestIntTy) {
     const llvm::DataLayout &DL = CGF.CGM.getDataLayout();

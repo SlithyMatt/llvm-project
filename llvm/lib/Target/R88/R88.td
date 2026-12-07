@@ -15,11 +15,13 @@ include "llvm/Target/Target.td"
 
 include "R88RegisterInfo.td"
 include "R88InstrInfo.td"
+include "R88CallingConv.td"
+include "GISel/R88RegisterBanks.td"
 
 def R88InstrInfo : InstrInfo;
 
-// The standard pseudos' pointer operands are 16-bit register pairs
-defm : RemapAllTargetPseudoPointerOperands<GR16>;
+// The standard pseudos' pointer operands are 16-bit pseudo-registers
+defm : RemapAllTargetPseudoPointerOperands<Imag16>;
 
 // The base ISA. ISA extensions become features (docs/DESIGN.md 6.6).
 def : ProcessorModel<"rocket88", NoSchedModel, []>;

@@ -4305,6 +4305,9 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
     Locality = (E->getNumArgs() > 2)
                    ? EmitScalarOrConstFoldImmArg(ICEArguments, 2, E)
                    : llvm::ConstantInt::get(Int32Ty, 3);
+    // The intrinsic's are i32, which int may not be (16 bits on some targets)
+    RW = Builder.CreateIntCast(RW, Int32Ty, /*isSigned=*/false);
+    Locality = Builder.CreateIntCast(Locality, Int32Ty, /*isSigned=*/false);
     Value *Data = llvm::ConstantInt::get(Int32Ty, 1);
     Function *F = CGM.getIntrinsic(Intrinsic::prefetch, Address->getType());
     Builder.CreateCall(F, {Address, RW, Locality, Data});

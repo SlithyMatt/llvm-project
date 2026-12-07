@@ -115,3 +115,5 @@ class R88ZeroRelax : R88Inst<(outs), (ins imm8:$v), ""> {
 }
 
 include "R88InstrTable.td"
+
+include "R88Pseudos.td"

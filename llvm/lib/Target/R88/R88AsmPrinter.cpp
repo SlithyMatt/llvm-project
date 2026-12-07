@@ -1,0 +1,1021 @@
+//===-- R88AsmPrinter.cpp - Rocket88 assembly output ----------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Code generation leaves only pseudo-instructions (R88Pseudos.td), and this
+// expands each into real instructions as it emits them. Values live in the
+// pseudo-registers __r0-__r15, which are memory: each operation goes
+// through A, and pointers through BC.
+//
+// A and BC are scratch, except where they hold an argument or a result
+// around a call or return. An expansion that needs one of them while it is
+// live saves it on the stack first, and allows for the bytes pushed in any
+// offset from SP. The flags are never live from one instruction to the
+// next.
+//
+//===----------------------------------------------------------------------===//
+
+#include "MCTargetDesc/R88InstPrinter.h"
+#include "MCTargetDesc/R88MCAsmInfo.h"
+#include "MCTargetDesc/R88MCTargetDesc.h"
+#include "R88.h"
+#include "R88InstrInfo.h"
+#include "R88Subtarget.h"
+#include "TargetInfo/R88TargetInfo.h"
+#include "llvm/CodeGen/AsmPrinter.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/IR/InstrTypes.h"
+#include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCExpr.h"
+#include "llvm/MC/MCInst.h"
+#include "llvm/MC/MCInstBuilder.h"
+#include "llvm/MC/MCStreamer.h"
+#include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/Compiler.h"
+#include "llvm/Support/ErrorHandling.h"
+
+using namespace llvm;
+
+#define DEBUG_TYPE "asm-printer"
+
+namespace {
+
+// One byte an instruction can read or write: memory (a pseudo-register
+// byte, or an address), a constant, or A, B or C
+struct Byte {
+  enum Kind { Mem, Imm, RegA, RegB, RegC } K;
+  const MCExpr *E = nullptr; // Mem: the address; Imm: the value, if symbolic
+  int64_t V = 0;             // Imm: the value, if a number
+};
+
+class R88AsmPrinter : public AsmPrinter {
+  const R88RegisterInfo *TRI = nullptr;
+  const MachineInstr *Cur = nullptr;
+  unsigned Pushed = 0; // Bytes the current expansion has pushed
+
+public:
+  static char ID;
+  R88AsmPrinter(TargetMachine &TM, std::unique_ptr<MCStreamer> Streamer)
+      : AsmPrinter(TM, std::move(Streamer), ID) {}
+
+  StringRef getPassName() const override { return "Rocket88 Assembly Printer"; }
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    TRI = MF.getSubtarget<R88Subtarget>().getRegisterInfo();
+    return AsmPrinter::runOnMachineFunction(MF);
+  }
+  void emitInstruction(const MachineInstr *MI) override;
+  bool PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
+                       const char *ExtraCode, raw_ostream &O) override;
+
+private:
+  // Emitting real instructions
+  void emit(unsigned Opc) { EmitToStreamer(*OutStreamer, MCInstBuilder(Opc)); }
+  void emit(unsigned Opc, const MCExpr *E) {
+    EmitToStreamer(*OutStreamer, MCInstBuilder(Opc).addExpr(E));
+  }
+  void emitImm(unsigned Opc, int64_t V);
+  const MCExpr *num(int64_t V) { return MCConstantExpr::create(V, OutContext); }
+  const MCExpr *plus(const MCExpr *E, int64_t V) {
+    return V ? MCBinaryExpr::createAdd(E, num(V), OutContext) : E;
+  }
+  const MCExpr *ref(MCSymbol *S) { return MCSymbolRefExpr::create(S, OutContext); }
+  MCSymbol *label() { return OutContext.createTempSymbol(); }
+  void place(MCSymbol *S) { OutStreamer->emitLabel(S); }
+
+  // Operands
+  const MCExpr *symbolOf(const MachineOperand &MO);
+  Byte byteOf(const MachineOperand &MO, unsigned I);
+  Byte regByte(MCRegister R, unsigned I);
+  unsigned width(const MachineOperand &MO) const;
+
+  // A and the bytes
+  void loadA(const Byte &B);
+  void storeA(const Byte &B);
+  void opA(unsigned Base, const Byte &B);
+
+  // Liveness of A and BC after the current instruction, and saving them
+  bool isLive(MCRegister R) const;
+  void save(bool A, bool BC);
+  void restore(bool A, bool BC);
+  struct Scratch {
+    R88AsmPrinter &P;
+    bool A, BC;
+    Scratch(R88AsmPrinter &P, bool NeedA, bool NeedBC)
+        : P(P), A(NeedA && P.isLive(R88::A)), BC(NeedBC && P.isLive(R88::BC)) {
+      P.save(A, BC);
+    }
+    ~Scratch() { P.restore(A, BC); }
+  };
+
+  // Pieces of expansions
+  void pointBC(const MachineOperand &P, int64_t Off);
+  void pointBCAtStack(int64_t Off);
+  void addToBC(int64_t Off);
+  void copy(const MachineOperand &D, const MachineOperand &S);
+  void copyPhys(MCRegister D, MCRegister S);
+  enum Flag { FZ, FNZ, FC, FNC };
+  Flag compare(const MachineOperand &A, const MachineOperand &B,
+               CmpInst::Predicate P, bool Wide);
+  void branchIf(Flag F, MCSymbol *Target);
+  void setFromFlag(Flag F, const MachineOperand &D);
+  void shift(const MachineInstr &MI, bool Wide, bool Variable);
+  void adjustSP(int64_t N);
+};
+
+} // namespace
+
+// The base opcodes of the ALU's operand forms: Op + 0..5 is the _A, _B,
+// _C, _I, _M, _IBC form in the generated table's order
+static unsigned formOf(unsigned Base, Byte::Kind K) {
+  struct Forms {
+    unsigned A, B, C, I, M;
+  };
+  static const std::pair<unsigned, Forms> Table[] = {
+      {R88::LDA_I, {R88::LDA_A, R88::LDA_B, R88::LDA_C, R88::LDA_I, R88::LDA_M}},
+      {R88::ADD_I, {R88::ADD_A, R88::ADD_B, R88::ADD_C, R88::ADD_I, R88::ADD_M}},
+      {R88::ADC_I, {R88::ADC_A, R88::ADC_B, R88::ADC_C, R88::ADC_I, R88::ADC_M}},
+      {R88::SUB_I, {R88::SUB_A, R88::SUB_B, R88::SUB_C, R88::SUB_I, R88::SUB_M}},
+      {R88::SBC_I, {R88::SBC_A, R88::SBC_B, R88::SBC_C, R88::SBC_I, R88::SBC_M}},
+      {R88::AND_I, {R88::AND_A, R88::AND_B, R88::AND_C, R88::AND_I, R88::AND_M}},
+      {R88::ORA_I, {R88::ORA_A, R88::ORA_B, R88::ORA_C, R88::ORA_I, R88::ORA_M}},
+      {R88::XOR_I, {R88::XOR_A, R88::XOR_B, R88::XOR_C, R88::XOR_I, R88::XOR_M}},
+  };
+  for (auto &[B, F] : Table) {
+    if (B != Base)
+      continue;
+    switch (K) {
+    case Byte::RegA:
+      return F.A;
+    case Byte::RegB:
+      return F.B;
+    case Byte::RegC:
+      return F.C;
+    case Byte::Imm:
+      return F.I;
+    case Byte::Mem:
+      return F.M;
+    }
+  }
+  llvm_unreachable("no such operation");
+}
+
+void R88AsmPrinter::emitImm(unsigned Opc, int64_t V) {
+  V &= 0xff;
+  if (V == 0)
+    if (const R88::ZeroForm *Z = R88::getZeroForm(Opc))
+      return emit(Z->Zero);
+  emit(Opc, num(V));
+}
+
+const MCExpr *R88AsmPrinter::symbolOf(const MachineOperand &MO) {
+  switch (MO.getType()) {
+  case MachineOperand::MO_GlobalAddress:
+    return plus(ref(getSymbol(MO.getGlobal())), MO.getOffset());
+  case MachineOperand::MO_ExternalSymbol:
+    return plus(ref(GetExternalSymbolSymbol(MO.getSymbolName())),
+                MO.getOffset());
+  case MachineOperand::MO_MachineBasicBlock:
+    return ref(MO.getMBB()->getSymbol());
+  case MachineOperand::MO_BlockAddress:
+    return plus(ref(GetBlockAddressSymbol(MO.getBlockAddress())),
+                MO.getOffset());
+  case MachineOperand::MO_MCSymbol:
+    return ref(MO.getMCSymbol());
+  case MachineOperand::MO_Immediate:
+    return num(MO.getImm());
+  default:
+    llvm_unreachable("unexpected operand");
+  }
+}
+
+// Byte I of register R: a pseudo-register byte is memory at __rN + k
+Byte R88AsmPrinter::regByte(MCRegister R, unsigned I) {
+  switch (R) {
+  case R88::A:
+    return {Byte::RegA};
+  case R88::B:
+    return {Byte::RegB};
+  case R88::C:
+    return {Byte::RegC};
+  case R88::BC:
+    return {I ? Byte::RegB : Byte::RegC};
+  default:
+    break;
+  }
+  for (unsigned N = 0; N != 16; ++N) {
+    MCRegister Pair = R88::R0 + N;
+    unsigned K;
+    if (R == Pair)
+      K = I;
+    else if (R == TRI->getSubReg(Pair, R88::sub_lo))
+      K = 0;
+    else if (R == TRI->getSubReg(Pair, R88::sub_hi))
+      K = 1;
+    else
+      continue;
+    MCSymbol *S = OutContext.getOrCreateSymbol("__r" + Twine(N));
+    return {Byte::Mem, plus(ref(S), K)};
+  }
+  report_fatal_error("R88: no byte access to this register");
+}
+
+Byte R88AsmPrinter::byteOf(const MachineOperand &MO, unsigned I) {
+  if (MO.isReg())
+    return regByte(MO.getReg(), I);
+  if (MO.isImm())
+    return {Byte::Imm, nullptr, (MO.getImm() >> (8 * I)) & 0xff};
+  // A symbol: lo() and hi() of its address
+  const MCExpr *E = symbolOf(MO);
+  unsigned Flags = MO.getTargetFlags();
+  bool Hi = Flags == R88II::MO_HI || (Flags != R88II::MO_LO && I == 1);
+  return {Byte::Imm,
+          MCSpecifierExpr::create(E, Hi ? R88::S_HI : R88::S_LO, OutContext)};
+}
+
+unsigned R88AsmPrinter::width(const MachineOperand &MO) const {
+  return R88::AnyR16RegClass.contains(MO.getReg()) ? 2 : 1;
+}
+
+void R88AsmPrinter::opA(unsigned Base, const Byte &B) {
+  unsigned Opc = formOf(Base, B.K);
+  if (B.K == Byte::Imm) {
+    if (!B.E)
+      return emitImm(Opc, B.V);
+    return emit(Opc, B.E);
+  }
+  if (B.K == Byte::Mem)
+    return emit(Opc, B.E);
+  emit(Opc);
+}
+
+void R88AsmPrinter::loadA(const Byte &B) {
+  if (B.K == Byte::RegA)
+    return;
+  opA(R88::LDA_I, B);
+}
+
+void R88AsmPrinter::storeA(const Byte &B) {
+  switch (B.K) {
+  case Byte::Mem:
+    return emit(R88::STA_M, B.E);
+  case Byte::RegA:
+    return;
+  case Byte::RegB:
+    return emit(R88::LDB_A);
+  case Byte::RegC:
+    return emit(R88::LDC_A);
+  case Byte::Imm:
+    llvm_unreachable("store to a constant");
+  }
+}
+
+// Whether R (or part of it) is read by the current instruction (as an
+// implicit operand) or after it before it is written
+bool R88AsmPrinter::isLive(MCRegister R) const {
+  // What the instruction itself passes on in it: a call's arguments, a
+  // return's result
+  for (const MachineOperand &MO : Cur->implicit_operands())
+    if (MO.isReg() && MO.readsReg() && MO.getReg().isPhysical() &&
+        TRI->regsOverlap(MO.getReg(), R))
+      return true;
+  const MachineBasicBlock &MBB = *Cur->getParent();
+  for (MachineBasicBlock::const_iterator I = std::next(Cur->getIterator()),
+                                          E = MBB.end();
+       I != E; ++I) {
+    bool Reads = false, Writes = false;
+    for (const MachineOperand &MO : I->operands()) {
+      if (MO.isRegMask()) {
+        Writes |= MO.clobbersPhysReg(R);
+        continue;
+      }
+      if (!MO.isReg() || !MO.getReg().isPhysical() ||
+          !TRI->regsOverlap(MO.getReg(), R))
+        continue;
+      if (MO.readsReg())
+        Reads = true;
+      if (MO.isDef() && TRI->isSuperRegisterEq(R, MO.getReg()))
+        Writes = true;
+    }
+    if (Reads)
+      return true;
+    if (Writes)
+      return false;
+  }
+  for (const MachineBasicBlock *S : MBB.successors())
+    for (const auto &LI : S->liveins())
+      if (TRI->regsOverlap(LI.PhysReg, R))
+        return true;
+  return false;
+}
+
+void R88AsmPrinter::save(bool A, bool BC) {
+  if (BC) {
+    emit(R88::PHB);
+    emit(R88::PHC);
+    Pushed += 2;
+  }
+  if (A) {
+    emit(R88::PHA);
+    Pushed += 1;
+  }
+}
+
+void R88AsmPrinter::restore(bool A, bool BC) {
+  if (A) {
+    emit(R88::PLA);
+    Pushed -= 1;
+  }
+  if (BC) {
+    emit(R88::PLC);
+    emit(R88::PLB);
+    Pushed -= 2;
+  }
+}
+
+// BC += Off (A is scratch for large offsets)
+void R88AsmPrinter::addToBC(int64_t Off) {
+  Off &= 0xffff;
+  if (Off <= 4) {
+    for (int64_t I = 0; I != Off; ++I)
+      emit(R88::INC_BC);
+    return;
+  }
+  if (Off >= 0xfffc) {
+    for (int64_t I = Off; I != 0x10000; ++I)
+      emit(R88::DEC_BC);
+    return;
+  }
+  emit(R88::LDA_C);
+  emitImm(R88::ADD_I, Off);
+  emit(R88::LDC_A);
+  emit(R88::LDA_B);
+  emitImm(R88::ADC_I, Off >> 8);
+  emit(R88::LDB_A);
+}
+
+// BC = pointer P + Off
+void R88AsmPrinter::pointBC(const MachineOperand &P, int64_t Off) {
+  Byte Lo = byteOf(P, 0), Hi = byteOf(P, 1);
+  emit(R88::LDB_M, Hi.E);
+  emit(R88::LDC_M, Lo.E);
+  addToBC(Off);
+}
+
+// BC = SP + Off, Off counted from SP as it is between instructions
+void R88AsmPrinter::pointBCAtStack(int64_t Off) {
+  emit(R88::LBCS);
+  addToBC(Off + Pushed);
+}
+
+void R88AsmPrinter::copyPhys(MCRegister D, MCRegister S) {
+  // Through the stack: push the source, pull it into the destination
+  auto Push = [&](MCRegister R) {
+    if (R == R88::BC) {
+      emit(R88::PHB);
+      emit(R88::PHC);
+    } else {
+      unsigned X = R == R88::DD ? R88::EXD : R88::EXE;
+      emit(X);
+      emit(R88::PHB);
+      emit(R88::PHC);
+      emit(X);
+    }
+  };
+  auto Pull = [&](MCRegister R) {
+    if (R == R88::BC) {
+      emit(R88::PLC);
+      emit(R88::PLB);
+    } else {
+      unsigned X = R == R88::DD ? R88::EXD : R88::EXE;
+      emit(X);
+      emit(R88::PLC);
+      emit(R88::PLB);
+      emit(X);
+    }
+  };
+  Push(S);
+  Pull(D);
+}
+
+// D = S, for MOV8 and MOV16
+void R88AsmPrinter::copy(const MachineOperand &DO, const MachineOperand &SO) {
+  MCRegister D = DO.getReg(), S = SO.getReg();
+  if (D == S)
+    return;
+  bool DGR = R88::GR16RegClass.contains(D), SGR = R88::GR16RegClass.contains(S);
+  if (DGR && SGR)
+    return copyPhys(D, S);
+  if (DGR || SGR) {
+    // Between BC, DD or EE and a pseudo-register: through BC
+    MCRegister P = DGR ? D : S;
+    const MachineOperand &M = DGR ? SO : DO;
+    unsigned X = P == R88::DD ? R88::EXD : P == R88::EE ? R88::EXE : 0;
+    if (X)
+      emit(X);
+    if (DGR) {
+      emit(R88::LDB_M, byteOf(M, 1).E);
+      emit(R88::LDC_M, byteOf(M, 0).E);
+    } else {
+      emit(R88::STB_M, byteOf(M, 1).E);
+      emit(R88::STC_M, byteOf(M, 0).E);
+    }
+    if (X)
+      emit(X);
+    return;
+  }
+  // Bytes: through A, unless one side is a register that can be loaded or
+  // stored directly
+  unsigned N = width(DO);
+  for (unsigned I = 0; I != N; ++I) {
+    Byte DB = byteOf(DO, I), SB = byteOf(SO, I);
+    if (DB.K == Byte::RegA) {
+      loadA(SB);
+    } else if (SB.K == Byte::RegA) {
+      storeA(DB);
+    } else if (DB.K == Byte::Mem && SB.K == Byte::RegB) {
+      emit(R88::STB_M, DB.E);
+    } else if (DB.K == Byte::Mem && SB.K == Byte::RegC) {
+      emit(R88::STC_M, DB.E);
+    } else if (DB.K == Byte::RegB && SB.K == Byte::Mem) {
+      emit(R88::LDB_M, SB.E);
+    } else if (DB.K == Byte::RegC && SB.K == Byte::Mem) {
+      emit(R88::LDC_M, SB.E);
+    } else {
+      Scratch Sc(*this, true, false);
+      loadA(SB);
+      storeA(DB);
+    }
+  }
+}
+
+// Set the flags for cc(A, B), and say which one holds the answer. A and BC
+// are scratch.
+R88AsmPrinter::Flag R88AsmPrinter::compare(const MachineOperand &A,
+                                           const MachineOperand &B,
+                                           CmpInst::Predicate P, bool Wide) {
+  const MachineOperand *L = &A, *R = &B;
+  switch (P) {
+  case CmpInst::ICMP_EQ:
+  case CmpInst::ICMP_NE:
+    if (!Wide) {
+      loadA(byteOf(*L, 0));
+      opA(R88::SUB_I, byteOf(*R, 0));
+    } else {
+      loadA(byteOf(*L, 0));
+      opA(R88::XOR_I, byteOf(*R, 0));
+      emit(R88::LDB_A);
+      loadA(byteOf(*L, 1));
+      opA(R88::XOR_I, byteOf(*R, 1));
+      emit(R88::ORA_B);
+    }
+    return P == CmpInst::ICMP_EQ ? FZ : FNZ;
+  default:
+    break;
+  }
+  // a > b is b < a, and a <= b is b >= a
+  bool Swap = P == CmpInst::ICMP_UGT || P == CmpInst::ICMP_ULE ||
+              P == CmpInst::ICMP_SGT || P == CmpInst::ICMP_SLE;
+  if (Swap)
+    std::swap(L, R);
+  bool Signed = CmpInst::isSigned(P);
+  bool Less = P == CmpInst::ICMP_ULT || P == CmpInst::ICMP_SLT ||
+              P == CmpInst::ICMP_UGT || P == CmpInst::ICMP_SGT;
+  unsigned N = Wide ? 2 : 1;
+  // The subtraction's borrow (C) is the unsigned l < r; for signed, the
+  // high bytes are compared with their sign bits flipped
+  for (unsigned I = 0; I != N; ++I) {
+    unsigned Op = I ? R88::SBC_I : R88::SUB_I;
+    if (Signed && I == N - 1) {
+      loadA(byteOf(*R, I));
+      emitImm(R88::XOR_I, 0x80);
+      emit(R88::LDB_A);
+      loadA(byteOf(*L, I));
+      emitImm(R88::XOR_I, 0x80);
+      emit(formOf(Op, Byte::RegB));
+    } else {
+      loadA(byteOf(*L, I));
+      opA(Op, byteOf(*R, I));
+    }
+  }
+  return Less ? FC : FNC;
+}
+
+// Jump to Target if the flag says so
+void R88AsmPrinter::branchIf(Flag F, MCSymbol *Target) {
+  switch (F) {
+  case FZ:
+    return emit(R88::JMPZ_M, ref(Target));
+  case FC:
+    return emit(R88::JMPC_M, ref(Target));
+  case FNZ:
+  case FNC: {
+    // Only relative forms for these: skip over a jump instead
+    MCSymbol *Skip = label();
+    emit(F == FNZ ? R88::JMPZ_M : R88::JMPC_M, ref(Skip));
+    emit(R88::JMP_M, ref(Target));
+    place(Skip);
+    return;
+  }
+  }
+}
+
+// D = the flag, as 0 or 1
+void R88AsmPrinter::setFromFlag(Flag F, const MachineOperand &D) {
+  if (F == FZ || F == FNZ) {
+    // A holds what was compared with 0: C = (A != 0)
+    emitImm(R88::CPA_I, 1);
+  }
+  emit(R88::LDAZ); // Keeps C
+  emit(R88::ROL_A);
+  if (F == FZ || F == FNC)
+    emitImm(R88::XOR_I, 1);
+  storeA(byteOf(D, 0));
+}
+
+// Shifts: SHL, LSHR, ASHR, by a constant or by a variable amount
+void R88AsmPrinter::shift(const MachineInstr &MI, bool Wide, bool Variable) {
+  unsigned Opc = MI.getOpcode();
+  enum { Left, Logical, Arith } Kind =
+      (Opc == R88::SHL8 || Opc == R88::SHL8i || Opc == R88::SHL16 ||
+       Opc == R88::SHL16i)
+          ? Left
+      : (Opc == R88::LSHR8 || Opc == R88::LSHR8i || Opc == R88::LSHR16 ||
+         Opc == R88::LSHR16i)
+          ? Logical
+          : Arith;
+  const MachineOperand &D = MI.getOperand(0), &S = MI.getOperand(1),
+                       &NO = MI.getOperand(2);
+  Scratch Sc(*this, true, Variable);
+
+  // One step: on A for bytes, in memory for 16 bits
+  auto Step = [&]() {
+    if (!Wide) {
+      if (Kind == Left)
+        emit(R88::ASL_A);
+      else if (Kind == Logical)
+        emit(R88::LSR_A);
+      else {
+        emitImm(R88::CPA_I, 0x80); // C = the sign
+        emit(R88::ROR_A);
+      }
+      return;
+    }
+    const MCExpr *Lo = byteOf(D, 0).E, *Hi = byteOf(D, 1).E;
+    if (Kind == Left) {
+      emit(R88::ASL_M, Lo);
+      emit(R88::ROL_M, Hi);
+    } else {
+      if (Kind == Logical) {
+        emit(R88::LSR_M, Hi);
+      } else {
+        emit(R88::LDA_M, Hi);
+        emitImm(R88::CPA_I, 0x80);
+        emit(R88::ROR_M, Hi);
+      }
+      emit(R88::ROR_M, Lo);
+    }
+  };
+
+  if (Variable)
+    emit(R88::LDB_M, byteOf(NO, 0).E); // Before D, which may share its place
+  if (!Wide) {
+    loadA(byteOf(S, 0));
+  } else {
+    for (unsigned I = 0; I != 2; ++I) {
+      loadA(byteOf(S, I));
+      storeA(byteOf(D, I));
+    }
+  }
+
+  if (!Variable) {
+    int64_t N = NO.getImm() & 0xff;
+    if (Wide && N >= 8) {
+      // A whole byte at once
+      const MCExpr *Lo = byteOf(D, 0).E, *Hi = byteOf(D, 1).E;
+      if (Kind == Left) {
+        emit(R88::LDA_M, Lo);
+        emit(R88::STA_M, Hi);
+        emit(R88::LDAZ);
+        emit(R88::STA_M, Lo);
+      } else {
+        emit(R88::LDA_M, Hi);
+        emit(R88::STA_M, Lo);
+        if (Kind == Logical) {
+          emit(R88::LDAZ);
+        } else {
+          emitImm(R88::CPA_I, 0x80);
+          emit(R88::LDAZ);
+          emit(R88::SBCZ); // 0 or $FF
+        }
+        emit(R88::STA_M, Hi);
+      }
+      N -= 8;
+    }
+    N = std::min<int64_t>(N, Wide ? 15 : 8);
+    for (int64_t I = 0; I != N; ++I)
+      Step();
+  } else {
+    // Loop B times
+    MCSymbol *Loop = label(), *End = label();
+    emit(R88::CPBZ);
+    emit(R88::JPNZ_R, ref(Loop));
+    emit(R88::JMPR_R, ref(End));
+    place(Loop);
+    Step();
+    emit(R88::DEC_B);
+    emit(R88::JPNZ_R, ref(Loop));
+    place(End);
+  }
+  if (!Wide)
+    storeA(byteOf(D, 0));
+}
+
+// SP += N, keeping A and BC: in the prologue they may hold arguments, and
+// in the epilogue results. Free bytes of __r0-__r7 hold them meanwhile.
+void R88AsmPrinter::adjustSP(int64_t N) {
+  if (N < 0 && N >= -8) {
+    // PHP moves SP down without touching a register
+    for (int64_t I = 0; I != -N; ++I)
+      emit(R88::PHP);
+    return;
+  }
+  bool SaveA = isLive(R88::A), SaveBC = isLive(R88::BC);
+  SmallVector<Byte, 3> Temps;
+  unsigned Need = SaveA + 2 * SaveBC;
+  for (unsigned R = 0; R != 8 && Temps.size() < Need; ++R)
+    for (unsigned Sub : {R88::sub_lo, R88::sub_hi})
+      if (Temps.size() < Need) {
+        MCRegister Bt = TRI->getSubReg(R88::R0 + R, Sub);
+        if (!isLive(Bt))
+          Temps.push_back(regByte(Bt, 0));
+      }
+  if (Temps.size() < Need) {
+    if (N > 0)
+      report_fatal_error("R88: no free pseudo-register byte for the epilogue");
+    for (int64_t I = 0; I != -N; ++I)
+      emit(R88::PHP);
+    return;
+  }
+  unsigned T = 0;
+  const Byte *TA = SaveA ? &Temps[T++] : nullptr;
+  const Byte *TB = SaveBC ? &Temps[T++] : nullptr;
+  const Byte *TC = SaveBC ? &Temps[T++] : nullptr;
+  if (TA)
+    emit(R88::STA_M, TA->E);
+  if (TB) {
+    emit(R88::STB_M, TB->E);
+    emit(R88::STC_M, TC->E);
+  }
+  emit(R88::LBCS);
+  addToBC(N);
+  emit(R88::LDS_BC);
+  if (TB) {
+    emit(R88::LDB_M, TB->E);
+    emit(R88::LDC_M, TC->E);
+  }
+  if (TA)
+    emit(R88::LDA_M, TA->E);
+}
+
+void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
+  Cur = MI;
+  Pushed = 0;
+  unsigned Opc = MI->getOpcode();
+  auto Op = [&](unsigned I) -> const MachineOperand & {
+    return MI->getOperand(I);
+  };
+
+  switch (Opc) {
+  case R88::LDI8:
+  case R88::LDI16: {
+    Scratch Sc(*this, true, false);
+    for (unsigned I = 0, N = Opc == R88::LDI16 ? 2 : 1; I != N; ++I) {
+      loadA(byteOf(Op(1), I));
+      storeA(byteOf(Op(0), I));
+    }
+    return;
+  }
+  case R88::MOV8:
+  case R88::MOV16:
+    return copy(Op(0), Op(1));
+
+  case R88::ADD8:
+  case R88::ADD8i:
+  case R88::ADD16:
+  case R88::ADD16i:
+  case R88::SUB8:
+  case R88::SUB8i:
+  case R88::SUB16:
+  case R88::SUB16i:
+  case R88::AND8:
+  case R88::AND8i:
+  case R88::AND16:
+  case R88::AND16i:
+  case R88::OR8:
+  case R88::OR8i:
+  case R88::OR16:
+  case R88::OR16i:
+  case R88::XOR8:
+  case R88::XOR8i:
+  case R88::XOR16:
+  case R88::XOR16i: {
+    unsigned First, Next;
+    switch (Opc) {
+    case R88::ADD8: case R88::ADD8i: case R88::ADD16: case R88::ADD16i:
+      First = R88::ADD_I, Next = R88::ADC_I;
+      break;
+    case R88::SUB8: case R88::SUB8i: case R88::SUB16: case R88::SUB16i:
+      First = R88::SUB_I, Next = R88::SBC_I;
+      break;
+    case R88::AND8: case R88::AND8i: case R88::AND16: case R88::AND16i:
+      First = Next = R88::AND_I;
+      break;
+    case R88::OR8: case R88::OR8i: case R88::OR16: case R88::OR16i:
+      First = Next = R88::ORA_I;
+      break;
+    default:
+      First = Next = R88::XOR_I;
+      break;
+    }
+    Scratch Sc(*this, true, false);
+    for (unsigned I = 0, N = width(Op(0)); I != N; ++I) {
+      loadA(byteOf(Op(1), I));
+      opA(I ? Next : First, byteOf(Op(2), I));
+      storeA(byteOf(Op(0), I));
+    }
+    return;
+  }
+
+  case R88::UADDO16:
+  case R88::UADDE16:
+  case R88::USUBO16:
+  case R88::USUBE16: {
+    bool Add = Opc == R88::UADDO16 || Opc == R88::UADDE16;
+    bool CarryIn = Opc == R88::UADDE16 || Opc == R88::USUBE16;
+    Scratch Sc(*this, true, false);
+    if (CarryIn) {
+      loadA(byteOf(Op(4), 0));
+      emit(R88::LSR_A); // C = the carry in
+    }
+    for (unsigned I = 0; I != 2; ++I) {
+      loadA(byteOf(Op(2), I));
+      unsigned O = Add ? (I || CarryIn ? R88::ADC_I : R88::ADD_I)
+                       : (I || CarryIn ? R88::SBC_I : R88::SUB_I);
+      opA(O, byteOf(Op(3), I));
+      storeA(byteOf(Op(0), I));
+    }
+    emit(R88::LDAZ); // Keeps C
+    emit(R88::ROL_A);
+    storeA(byteOf(Op(1), 0));
+    return;
+  }
+
+  case R88::SHL8i:
+  case R88::LSHR8i:
+  case R88::ASHR8i:
+    return shift(*MI, false, false);
+  case R88::SHL8:
+  case R88::LSHR8:
+  case R88::ASHR8:
+    return shift(*MI, false, true);
+  case R88::SHL16i:
+  case R88::LSHR16i:
+  case R88::ASHR16i:
+    return shift(*MI, true, false);
+  case R88::SHL16:
+  case R88::LSHR16:
+  case R88::ASHR16:
+    return shift(*MI, true, true);
+
+  case R88::ZEXT16:
+  case R88::SEXT16: {
+    Scratch Sc(*this, true, false);
+    loadA(byteOf(Op(1), 0));
+    storeA(byteOf(Op(0), 0));
+    if (Opc == R88::SEXT16) {
+      emitImm(R88::CPA_I, 0x80); // C = the sign
+      emit(R88::LDAZ);
+      emit(R88::SBCZ); // 0 or $FF
+    } else {
+      emit(R88::LDAZ);
+    }
+    storeA(byteOf(Op(0), 1));
+    return;
+  }
+
+  case R88::SETCC8:
+  case R88::SETCC16: {
+    Scratch Sc(*this, true, true);
+    Flag F = compare(Op(1), Op(2), CmpInst::Predicate(Op(3).getImm()),
+                     Opc == R88::SETCC16);
+    setFromFlag(F, Op(0));
+    return;
+  }
+
+  case R88::SELECT8:
+  case R88::SELECT16: {
+    Scratch Sc(*this, true, false);
+    MCSymbol *True = label(), *End = label();
+    loadA(byteOf(Op(1), 0));
+    emit(R88::JPNZ_R, ref(True));
+    unsigned N = width(Op(0));
+    for (unsigned I = 0; I != N; ++I) {
+      loadA(byteOf(Op(3), I));
+      storeA(byteOf(Op(0), I));
+    }
+    emit(R88::JMPR_R, ref(End));
+    place(True);
+    for (unsigned I = 0; I != N; ++I) {
+      loadA(byteOf(Op(2), I));
+      storeA(byteOf(Op(0), I));
+    }
+    place(End);
+    return;
+  }
+
+  case R88::LD8:
+  case R88::LD16: {
+    Scratch Sc(*this, true, true);
+    pointBC(Op(1), Op(2).getImm());
+    for (unsigned I = 0, N = width(Op(0)); I != N; ++I) {
+      if (I)
+        emit(R88::INC_BC);
+      emit(R88::LDA_IBC);
+      storeA(byteOf(Op(0), I));
+    }
+    return;
+  }
+  case R88::ST8:
+  case R88::ST16: {
+    Scratch Sc(*this, true, true);
+    pointBC(Op(1), Op(2).getImm());
+    for (unsigned I = 0, N = width(Op(0)); I != N; ++I) {
+      if (I)
+        emit(R88::INC_BC);
+      loadA(byteOf(Op(0), I));
+      emit(R88::STA_IBC);
+    }
+    return;
+  }
+  case R88::LD8A:
+  case R88::LD16A: {
+    Scratch Sc(*this, true, false);
+    const MCExpr *Addr = symbolOf(Op(1));
+    for (unsigned I = 0, N = width(Op(0)); I != N; ++I) {
+      emit(R88::LDA_M, plus(Addr, I));
+      storeA(byteOf(Op(0), I));
+    }
+    return;
+  }
+  case R88::ST8A:
+  case R88::ST16A: {
+    Scratch Sc(*this, true, false);
+    const MCExpr *Addr = symbolOf(Op(1));
+    for (unsigned I = 0, N = width(Op(0)); I != N; ++I) {
+      loadA(byteOf(Op(0), I));
+      emit(R88::STA_M, plus(Addr, I));
+    }
+    return;
+  }
+  case R88::LD8F:
+  case R88::LD16F: {
+    Scratch Sc(*this, true, true);
+    pointBCAtStack(Op(1).getImm() + Op(2).getImm());
+    for (unsigned I = 0, N = width(Op(0)); I != N; ++I) {
+      if (I)
+        emit(R88::INC_BC);
+      emit(R88::LDA_IBC);
+      storeA(byteOf(Op(0), I));
+    }
+    return;
+  }
+  case R88::ST8F:
+  case R88::ST16F: {
+    Scratch Sc(*this, true, true);
+    pointBCAtStack(Op(1).getImm() + Op(2).getImm());
+    for (unsigned I = 0, N = width(Op(0)); I != N; ++I) {
+      if (I)
+        emit(R88::INC_BC);
+      loadA(byteOf(Op(0), I));
+      emit(R88::STA_IBC);
+    }
+    return;
+  }
+  case R88::FRAMEADDR: {
+    Scratch Sc(*this, true, true);
+    pointBCAtStack(Op(1).getImm() + Op(2).getImm());
+    emit(R88::STC_M, byteOf(Op(0), 0).E);
+    emit(R88::STB_M, byteOf(Op(0), 1).E);
+    return;
+  }
+  case R88::ADJSP:
+    return adjustSP(Op(0).getImm());
+
+  case R88::BR:
+    if (!MI->getParent()->isLayoutSuccessor(Op(0).getMBB()))
+      emit(R88::JMP_M, ref(Op(0).getMBB()->getSymbol()));
+    return;
+  case R88::BRCC8:
+  case R88::BRCC16: {
+    Flag F;
+    {
+      Scratch Sc(*this, true, true);
+      F = compare(Op(0), Op(1), CmpInst::Predicate(Op(2).getImm()),
+                  Opc == R88::BRCC16);
+      // Restoring would change the flags: A and BC are never live at a
+      // branch (nothing is passed between blocks in them)
+      Sc.A = Sc.BC = false;
+      assert(!Pushed && "A or BC live at a branch");
+    }
+    branchIf(F, Op(3).getMBB()->getSymbol());
+    return;
+  }
+  case R88::BRIND: {
+    // JMP (BC) jumps to the address stored at BC: point BC at the
+    // pseudo-register that holds the target
+    const MCExpr *E = byteOf(Op(0), 0).E;
+    emit(R88::LDB_I, MCSpecifierExpr::create(E, R88::S_HI, OutContext));
+    emit(R88::LDC_I, MCSpecifierExpr::create(E, R88::S_LO, OutContext));
+    emit(R88::JMP_IBC);
+    return;
+  }
+  case R88::BRNZ:
+  case R88::BRZ:
+    loadA(byteOf(Op(0), 0));
+    branchIf(Opc == R88::BRNZ ? FNZ : FZ, Op(1).getMBB()->getSymbol());
+    return;
+
+  case R88::CALL:
+    emit(R88::JSR_M, symbolOf(Op(0)));
+    return;
+  case R88::ICALL: {
+    // Store the callee and the return address at SP, SP + 2, and "return"
+    // to the callee, which returns to Ret
+    MCSymbol *Ret = label();
+    {
+      Scratch Sc(*this, true, true);
+      pointBCAtStack(0);
+      for (unsigned I = 0; I != 2; ++I) {
+        loadA(byteOf(Op(0), I));
+        emit(R88::STA_IBC);
+        emit(R88::INC_BC);
+      }
+      emit(R88::LDA_I, MCSpecifierExpr::create(ref(Ret), R88::S_LO, OutContext));
+      emit(R88::STA_IBC);
+      emit(R88::INC_BC);
+      emit(R88::LDA_I, MCSpecifierExpr::create(ref(Ret), R88::S_HI, OutContext));
+      emit(R88::STA_IBC);
+    }
+    emit(R88::RTS);
+    place(Ret);
+    // The two RTSs took 4 bytes off the stack: put SP back
+    for (unsigned I = 0; I != 4; ++I)
+      emit(R88::PHP);
+    return;
+  }
+  case R88::RET:
+    emit(R88::RTS);
+    return;
+
+  default:
+    report_fatal_error(Twine("R88: no expansion for ") +
+                       MF->getSubtarget().getInstrInfo()->getName(Opc));
+  }
+}
+
+// An inline asm operand: a pseudo-register is its address, __rN (or
+// __rN+1 for a high byte), which instructions take as an absolute operand
+bool R88AsmPrinter::PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
+                                    const char *ExtraCode, raw_ostream &O) {
+  if (ExtraCode && ExtraCode[0])
+    return AsmPrinter::PrintAsmOperand(MI, OpNo, ExtraCode, O);
+  const MachineOperand &MO = MI->getOperand(OpNo);
+  if (MO.isReg()) {
+    Byte B = regByte(MO.getReg(), 0);
+    if (B.K == Byte::Mem)
+      MAI.printExpr(O, *B.E);
+    else
+      O << StringRef(R88InstPrinter::getRegisterName(MO.getReg())).lower();
+    return false;
+  }
+  if (MO.isImm()) {
+    O << MO.getImm();
+    return false;
+  }
+  return AsmPrinter::PrintAsmOperand(MI, OpNo, ExtraCode, O);
+}
+
+char R88AsmPrinter::ID = 0;
+
+INITIALIZE_PASS(R88AsmPrinter, "r88-asm-printer", "Rocket88 Assembly Printer",
+                false, false)
+
+extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void
+LLVMInitializeR88AsmPrinter() {
+  RegisterAsmPrinter<R88AsmPrinter> X(getTheR88Target());
+}

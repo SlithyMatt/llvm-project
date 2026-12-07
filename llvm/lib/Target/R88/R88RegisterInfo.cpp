@@ -1,0 +1,67 @@
+//===-- R88RegisterInfo.cpp - Rocket88 register information ---------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "R88RegisterInfo.h"
+#include "R88FrameLowering.h"
+#include "R88.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
+
+using namespace llvm;
+
+#define GET_REGINFO_TARGET_DESC
+#include "R88GenRegisterInfo.inc"
+
+R88RegisterInfo::R88RegisterInfo() : R88GenRegisterInfo(R88::PC) {}
+
+const MCPhysReg *
+R88RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
+  if (MF->getFunction().hasFnAttribute("interrupt"))
+    return CSR_R88_Interrupt_SaveList;
+  return CSR_R88_SaveList;
+}
+
+const uint32_t *R88RegisterInfo::getCallPreservedMask(const MachineFunction &MF,
+                                                      CallingConv::ID) const {
+  return CSR_R88_RegMask;
+}
+
+BitVector R88RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
+  BitVector Reserved(getNumRegs());
+  Reserved.set(R88::SP);
+  Reserved.set(R88::P);
+  Reserved.set(R88::PC);
+  return Reserved;
+}
+
+const TargetRegisterClass *
+R88RegisterInfo::getPointerRegClass(unsigned Kind) const {
+  return &R88::Imag16RegClass;
+}
+
+// A frame index becomes an offset from SP, as it is in the function's body:
+// the stack frame is [SP, SP + stack size), and the return address is just
+// above it. The pseudo's next operand is the offset within the object.
+bool R88RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
+                                          int SPAdj, unsigned FIOperandNum,
+                                          RegScavenger *RS) const {
+  MachineInstr &MI = *II;
+  const MachineFrameInfo &MFI = MI.getMF()->getFrameInfo();
+  int FI = MI.getOperand(FIOperandNum).getIndex();
+  int64_t Off = MFI.getObjectOffset(FI) + MFI.getStackSize() + SPAdj;
+  MachineOperand &Extra = MI.getOperand(FIOperandNum + 1);
+  MI.getOperand(FIOperandNum).ChangeToImmediate(Off + Extra.getImm());
+  Extra.setImm(0);
+  return false;
+}
+
+Register R88RegisterInfo::getFrameRegister(const MachineFunction &MF) const {
+  return R88::SP;
+}

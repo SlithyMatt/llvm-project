@@ -7123,6 +7123,14 @@ static void handleAvailableOnlyInDefaultEvalMethod(Sema &S, Decl *D,
   handleSimpleAttribute<AvailableOnlyInDefaultEvalMethodAttr>(S, D, AL);
 }
 
+// Rocket88 bank(P): put the function in code bank P
+static void handleR88BankAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
+  uint32_t Page;
+  if (!S.checkUInt32Argument(AL, AL.getArgAsExpr(0), Page))
+    return;
+  D->addAttr(::new (S.Context) R88BankAttr(S.Context, AL, Page));
+}
+
 static void handleNoMergeAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   auto *VDecl = dyn_cast<VarDecl>(D);
   if (VDecl && !VDecl->isFunctionPointerType()) {
@@ -7722,6 +7730,9 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
     break;
   case ParsedAttr::AT_AVRSignal:
     S.AVR().handleSignalAttr(D, AL);
+    break;
+  case ParsedAttr::AT_R88Bank:
+    handleR88BankAttr(S, D, AL);
     break;
   case ParsedAttr::AT_BPFPreserveAccessIndex:
     S.BPF().handlePreserveAccessIndexAttr(D, AL);

@@ -23,6 +23,8 @@ public:
                           const MCSpecifierExpr &Expr) const override;
   bool evaluateAsRelocatableImpl(const MCSpecifierExpr &Expr, MCValue &Res,
                                  const MCAssembler *Asm) const override;
+  // A symbol spelled like a register or an operator ("b", "lo") is quoted
+  bool isValidUnquotedName(StringRef Name) const override;
 };
 
 namespace R88 {

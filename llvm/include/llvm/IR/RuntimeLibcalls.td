@@ -2660,6 +2660,16 @@ def LanaiSystemLibrary
 }
 
 //===----------------------------------------------------------------------===//
+// Rocket88 Runtime Libcalls
+//===----------------------------------------------------------------------===//
+
+// The libgcc names, which r88-backends' runtime library (r88rt) provides
+def isR88 : RuntimeLibcallPredicate<"TT.getArch() == Triple::r88">;
+
+def R88SystemLibrary
+    : SystemRuntimeLibrary<isR88, (add DefaultRuntimeLibcallImpls)>;
+
+//===----------------------------------------------------------------------===//
 // Mips16 Runtime Libcalls
 //===----------------------------------------------------------------------===//
 

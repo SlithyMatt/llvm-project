@@ -485,6 +485,7 @@ def TargetLoongArch : TargetArch<["loongarch32", "loongarch64"]>;
 def TargetMips32 : TargetArch<["mips", "mipsel"]>;
 def TargetAnyMips : TargetArch<["mips", "mipsel", "mips64", "mips64el"]>;
 def TargetMSP430 : TargetArch<["msp430"]>;
+def TargetR88 : TargetArch<["r88"]>;
 def TargetM68k : TargetArch<["m68k"]>;
 def TargetRISCV : TargetArch<["riscv32", "riscv64", "riscv32be", "riscv64be"]>;
 def TargetX86 : TargetArch<["x86"]>;
@@ -1092,6 +1093,21 @@ def AVRSignal : InheritableAttr, TargetSpecificAttr<TargetAVR> {
   let Subjects = SubjectList<[Function]>;
   let Documentation = [AVRSignalDocs];
 }
+
+def R88Fixed : InheritableAttr, TargetSpecificAttr<TargetR88> {
+  let Spellings = [GCC<"fixed">];
+  let Subjects = SubjectList<[Function]>;
+  let Documentation = [R88BankDocs];
+  let SimpleHandler = 1;
+}
+
+def R88Bank : InheritableAttr, TargetSpecificAttr<TargetR88> {
+  let Spellings = [GCC<"bank">];
+  let Args = [UnsignedArgument<"Page">];
+  let Subjects = SubjectList<[Function]>;
+  let Documentation = [R88BankDocs];
+}
+def : MutualExclusions<[R88Fixed, R88Bank]>;
 
 def AsmLabel : InheritableAttr {
   let Spellings = [CustomKeyword<"asm">, CustomKeyword<"__asm">, CustomKeyword<"__asm__">];

@@ -6,12 +6,93 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Code generation comes with milestone M3b. Until then the target has only
-// its MC layer (assembler, disassembler, object writer), and this
-// initializer, which every target provides, registers nothing.
+// Code generation is GlobalISel's: IRTranslator, Legalizer, RegBankSelect
+// and InstructionSelect, then register allocation and frame lowering. The
+// pseudo-instructions are expanded by R88AsmPrinter.
 //
 //===----------------------------------------------------------------------===//
 
+#include "R88TargetMachine.h"
+#include "R88.h"
+#include "R88MachineFunctionInfo.h"
+#include "TargetInfo/R88TargetInfo.h"
+#include "llvm/CodeGen/GlobalISel/IRTranslator.h"
+#include "llvm/CodeGen/GlobalISel/InstructionSelect.h"
+#include "llvm/CodeGen/GlobalISel/Legalizer.h"
+#include "llvm/CodeGen/GlobalISel/RegBankSelect.h"
+#include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
+#include "llvm/CodeGen/TargetPassConfig.h"
+#include "llvm/InitializePasses.h"
+#include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Compiler.h"
 
-extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeR88Target() {}
+using namespace llvm;
+
+extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeR88Target() {
+  RegisterTargetMachine<R88TargetMachine> X(getTheR88Target());
+  PassRegistry &PR = *PassRegistry::getPassRegistry();
+  initializeGlobalISel(PR);
+  initializeR88AsmPrinterPass(PR);
+}
+
+R88TargetMachine::R88TargetMachine(const Target &T, const Triple &TT,
+                                   StringRef CPU, StringRef FS,
+                                   const TargetOptions &Options,
+                                   std::optional<Reloc::Model> RM,
+                                   std::optional<CodeModel::Model> CM,
+                                   CodeGenOptLevel OL, bool JIT)
+    : CodeGenTargetMachineImpl(T, TT.computeDataLayout(), TT, CPU, FS, Options,
+                               RM.value_or(Reloc::Static),
+                               getEffectiveCodeModel(CM, CodeModel::Small), OL),
+      TLOF(std::make_unique<TargetLoweringObjectFileELF>()),
+      Subtarget(TT, CPU, FS, *this) {
+  initAsmInfo();
+  setGlobalISel(true);
+  setGlobalISelAbort(GlobalISelAbortMode::Enable);
+  // Each function in its own .text.<fn>, which the bank packer places
+  // (ABI.md 5); data too, so that ld drops what is unused
+  this->Options.FunctionSections = true;
+  this->Options.DataSections = true;
+}
+
+R88TargetMachine::~R88TargetMachine() = default;
+
+MachineFunctionInfo *R88TargetMachine::createMachineFunctionInfo(
+    BumpPtrAllocator &Allocator, const Function &F,
+    const TargetSubtargetInfo *STI) const {
+  return R88MachineFunctionInfo::create<R88MachineFunctionInfo>(Allocator, F,
+                                                                STI);
+}
+
+namespace {
+class R88PassConfig : public TargetPassConfig {
+public:
+  R88PassConfig(R88TargetMachine &TM, PassManagerBase &PM)
+      : TargetPassConfig(TM, PM) {}
+
+  void addIRPasses() override {
+    addPass(createR88LowerFarPass());
+    TargetPassConfig::addIRPasses();
+  }
+  bool addIRTranslator() override {
+    addPass(new IRTranslator(getOptLevel()));
+    return false;
+  }
+  bool addLegalizeMachineIR() override {
+    addPass(new Legalizer());
+    return false;
+  }
+  bool addRegBankSelect() override {
+    addPass(new RegBankSelect());
+    return false;
+  }
+  bool addGlobalInstructionSelect() override {
+    addPass(new InstructionSelect(getOptLevel()));
+    return false;
+  }
+};
+} // namespace
+
+TargetPassConfig *R88TargetMachine::createPassConfig(PassManagerBase &PM) {
+  return new R88PassConfig(*this, PM);
+}

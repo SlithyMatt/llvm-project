@@ -95,16 +95,14 @@ struct CodeGenTypeCache {
   unsigned char PointerWidthInBits;
 
   /// The size and alignment of a pointer into the generic address space.
-  union {
-    unsigned char PointerAlignInBytes;
-    unsigned char PointerSizeInBytes;
-  };
+  /// They are separate: on some targets (Rocket88) a pointer's alignment is
+  /// less than its size.
+  unsigned char PointerAlignInBytes;
+  unsigned char PointerSizeInBytes;
 
   /// The size and alignment of size_t.
-  union {
-    unsigned char SizeSizeInBytes; // sizeof(size_t)
-    unsigned char SizeAlignInBytes;
-  };
+  unsigned char SizeSizeInBytes; // sizeof(size_t)
+  unsigned char SizeAlignInBytes;
 
   CharUnits getSizeSize() const {
     return CharUnits::fromQuantity(SizeSizeInBytes);
