@@ -39,6 +39,7 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
 
   getActionDefinitionsBuilder({G_IMPLICIT_DEF, G_FREEZE, G_PHI})
       .legalFor({s8, s16, p0})
+      .scalarize(0)
       .widenScalarToNextPow2(0)
       .clampScalar(0, s8, s16);
 
@@ -74,8 +75,8 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
       .clampScalar(0, s16, s64);
   getActionDefinitionsBuilder({G_SDIVREM, G_UDIVREM}).lower();
 
-  // 32- and 64-bit shifts: by a constant, in 16-bit pieces; by a variable,
-  // a call (__ashlsi3, ...), which is far smaller than doing it inline
+  // 32- and 64-bit shifts: by whole bytes, inline; otherwise a call
+  // (__ashlsi3, ...), which is far smaller than doing it bit by bit
   getActionDefinitionsBuilder({G_SHL, G_LSHR, G_ASHR})
       .legalFor({{s8, s8}, {s16, s8}})
       .clampScalar(1, s8, s8)
@@ -135,6 +136,13 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
                Q.Types[1].getSizeInBits() % 8 == 0;
       });
   getActionDefinitionsBuilder(G_UNMERGE_VALUES).legalFor({{s8, s16}});
+  // Small vectors (SROA makes them of unions of bytes) become their
+  // elements, by constant indices
+  getActionDefinitionsBuilder({G_INSERT_VECTOR_ELT, G_EXTRACT_VECTOR_ELT})
+      .lower();
+  getActionDefinitionsBuilder(G_BITCAST).lowerIf([](const LegalityQuery &Q) {
+    return Q.Types[0].isVector() || Q.Types[1].isVector();
+  });
 
   getActionDefinitionsBuilder({G_LOAD, G_STORE})
       .legalForTypesWithMemDesc({{s8, p0, s8, 1},
@@ -226,9 +234,40 @@ bool R88LegalizerInfo::legalizeCustom(LegalizerHelper &Helper,
              N = MI.getOperand(2).getReg();
     LLT Ty = MRI.getType(D);
     // (the count may be a truncated constant, once it is narrowed to 8 bits)
-    if (getIConstantVRegValWithLookThrough(N, MRI))
-      return Helper.narrowScalar(MI, 0, Ty.divide(2)) ==
-             LegalizerHelper::Legalized;
+    if (auto K = getIConstantVRegValWithLookThrough(N, MRI)) {
+      unsigned W = Ty.getSizeInBits();
+      uint64_t Amt = K->Value.getZExtValue();
+      if (Amt < W && Amt % 8 == 0) {
+        // Whole bytes: they only move over
+        const LLT s8 = LLT::scalar(8), s16 = LLT::scalar(16);
+        unsigned NB = W / 8, M = Amt / 8;
+        SmallVector<Register, 8> In, Out;
+        auto Halves16 = B.buildUnmerge(s16, X);
+        for (unsigned H = 0; H != NB / 2; ++H) {
+          auto Bytes = B.buildUnmerge(s8, Halves16.getReg(H));
+          In.push_back(Bytes.getReg(0));
+          In.push_back(Bytes.getReg(1));
+        }
+        Register Fill;
+        if (MI.getOpcode() == G_ASHR)
+          Fill = B.buildAShr(s8, In[NB - 1], B.buildConstant(s8, 7))
+                     .getReg(0);
+        else
+          Fill = B.buildConstant(s8, 0).getReg(0);
+        SmallVector<Register, 4> Halves;
+        for (unsigned I = 0; I != NB; ++I) {
+          int From = MI.getOpcode() == G_SHL ? int(I) - int(M) : int(I + M);
+          Out.push_back(From >= 0 && From < int(NB) ? In[From] : Fill);
+          if (I % 2)
+            Halves.push_back(
+                B.buildMergeLikeInstr(s16, {Out[I - 1], Out[I]}).getReg(0));
+        }
+        B.buildMergeLikeInstr(D, Halves);
+        MI.eraseFromParent();
+        return true;
+      }
+      // Otherwise a call is far smaller than doing it bit by bit
+    }
     bool Wide = Ty.getSizeInBits() == 64;
     const char *Name = MI.getOpcode() == G_SHL    ? (Wide ? "__ashldi3" : "__ashlsi3")
                        : MI.getOpcode() == G_LSHR ? (Wide ? "__lshrdi3" : "__lshrsi3")

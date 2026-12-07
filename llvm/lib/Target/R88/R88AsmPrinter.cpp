@@ -36,6 +36,7 @@
 #include "llvm/MC/MCInstBuilder.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/ErrorHandling.h"
 
@@ -51,7 +52,17 @@ struct Byte {
   enum Kind { Mem, Imm, RegA, RegB, RegC } K;
   const MCExpr *E = nullptr; // Mem: the address; Imm: the value, if symbolic
   int64_t V = 0;             // Imm: the value, if a number
+  int Slot = -1;             // Mem: which pseudo-register byte, if one
 };
+
+// Whether two bytes are known to be the same place
+static bool same(const Byte &X, const Byte &Y) {
+  if (X.K != Y.K)
+    return false;
+  if (X.K == Byte::Mem)
+    return X.Slot >= 0 && X.Slot == Y.Slot;
+  return X.K != Byte::Imm;
+}
 
 class R88AsmPrinter : public AsmPrinter {
   const R88RegisterInfo *TRI = nullptr;
@@ -117,6 +128,8 @@ private:
   void pointBCAtStack(int64_t Off);
   void addToBC(int64_t Off);
   void copy(const MachineOperand &D, const MachineOperand &S);
+  bool moveByteDirect(const Byte &D, const Byte &S);
+  void moveByte(const Byte &D, const Byte &S);
   void copyPhys(MCRegister D, MCRegister S);
   enum Flag { FZ, FNZ, FC, FNC };
   Flag compare(const MachineOperand &A, const MachineOperand &B,
@@ -219,7 +232,7 @@ Byte R88AsmPrinter::regByte(MCRegister R, unsigned I) {
     else
       continue;
     MCSymbol *S = OutContext.getOrCreateSymbol("__r" + Twine(N));
-    return {Byte::Mem, plus(ref(S), K)};
+    return {Byte::Mem, plus(ref(S), K), 0, int(2 * N + K)};
   }
   report_fatal_error("R88: no byte access to this register");
 }
@@ -340,12 +353,12 @@ void R88AsmPrinter::restore(bool A, bool BC) {
 // BC += Off (A is scratch for large offsets)
 void R88AsmPrinter::addToBC(int64_t Off) {
   Off &= 0xffff;
-  if (Off <= 4) {
+  if (Off <= 6) {
     for (int64_t I = 0; I != Off; ++I)
       emit(R88::INC_BC);
     return;
   }
-  if (Off >= 0xfffc) {
+  if (Off >= 0xfffa) {
     for (int64_t I = Off; I != 0x10000; ++I)
       emit(R88::DEC_BC);
     return;
@@ -433,24 +446,53 @@ void R88AsmPrinter::copy(const MachineOperand &DO, const MachineOperand &SO) {
   unsigned N = width(DO);
   for (unsigned I = 0; I != N; ++I) {
     Byte DB = byteOf(DO, I), SB = byteOf(SO, I);
-    if (DB.K == Byte::RegA) {
-      loadA(SB);
-    } else if (SB.K == Byte::RegA) {
-      storeA(DB);
-    } else if (DB.K == Byte::Mem && SB.K == Byte::RegB) {
-      emit(R88::STB_M, DB.E);
-    } else if (DB.K == Byte::Mem && SB.K == Byte::RegC) {
-      emit(R88::STC_M, DB.E);
-    } else if (DB.K == Byte::RegB && SB.K == Byte::Mem) {
-      emit(R88::LDB_M, SB.E);
-    } else if (DB.K == Byte::RegC && SB.K == Byte::Mem) {
-      emit(R88::LDC_M, SB.E);
-    } else {
-      Scratch Sc(*this, true, false);
-      loadA(SB);
-      storeA(DB);
-    }
+    if (moveByteDirect(DB, SB))
+      continue;
+    Scratch Sc(*this, true, false);
+    loadA(SB);
+    storeA(DB);
   }
+}
+
+// D = S without going through A, if one instruction (or none) can do it
+bool R88AsmPrinter::moveByteDirect(const Byte &D, const Byte &S) {
+  if (same(D, S))
+    return true;
+  if (D.K == Byte::RegA) {
+    loadA(S);
+    return true;
+  }
+  if (S.K == Byte::RegA) {
+    storeA(D);
+    return true;
+  }
+  bool DR = D.K == Byte::RegB || D.K == Byte::RegC;
+  bool SR = S.K == Byte::RegB || S.K == Byte::RegC;
+  if (D.K == Byte::Mem && SR) {
+    emit(S.K == Byte::RegB ? R88::STB_M : R88::STC_M, D.E);
+    return true;
+  }
+  if (DR) {
+    bool ToB = D.K == Byte::RegB;
+    if (S.K == Byte::Mem)
+      emit(ToB ? R88::LDB_M : R88::LDC_M, S.E);
+    else if (S.K == Byte::Imm && S.E)
+      emit(ToB ? R88::LDB_I : R88::LDC_I, S.E);
+    else if (S.K == Byte::Imm)
+      emitImm(ToB ? R88::LDB_I : R88::LDC_I, S.V);
+    else
+      emit(ToB ? R88::LDB_C : R88::LDC_B);
+    return true;
+  }
+  return false;
+}
+
+// D = S, with A as scratch (the caller saves it)
+void R88AsmPrinter::moveByte(const Byte &D, const Byte &S) {
+  if (moveByteDirect(D, S))
+    return;
+  loadA(S);
+  storeA(D);
 }
 
 // Set the flags for cc(A, B), and say which one holds the answer. A and BC
@@ -550,6 +592,77 @@ void R88AsmPrinter::shift(const MachineInstr &MI, bool Wide, bool Variable) {
           : Arith;
   const MachineOperand &D = MI.getOperand(0), &S = MI.getOperand(1),
                        &NO = MI.getOperand(2);
+
+  if (Wide && !Variable) {
+    // By a constant: the operands are pseudo-registers
+    int64_t N = std::min<int64_t>(NO.getImm() & 0xff, 15);
+    Byte DL = byteOf(D, 0), DH = byteOf(D, 1), SL = byteOf(S, 0),
+         SH = byteOf(S, 1);
+    if (N >= 8) {
+      // One byte moves over, and shifts on A
+      Scratch Sc(*this, true, false);
+      loadA(Kind == Left ? SL : SH);
+      for (int64_t I = 8; I != N; ++I) {
+        if (Kind == Left) {
+          emit(R88::ASL_A);
+        } else if (Kind == Logical) {
+          emit(R88::LSR_A);
+        } else {
+          emitImm(R88::CPA_I, 0x80); // C = the sign
+          emit(R88::ROR_A);
+        }
+      }
+      if (Kind == Left) {
+        storeA(DH);
+        emit(R88::LDAZ);
+        storeA(DL);
+      } else {
+        storeA(DL);
+        if (Kind == Arith) {
+          emitImm(R88::CPA_I, 0x80);
+          emit(R88::LDAZ);
+          emit(R88::SBCZ); // 0 or $FF
+        } else {
+          emit(R88::LDAZ);
+        }
+        storeA(DH);
+      }
+      return;
+    }
+    if (N == 0) {
+      moveByte(DL, SL);
+      moveByte(DH, SH);
+      return;
+    }
+    // Bit by bit, in memory or on B and C, whichever is shorter
+    bool InPlace = same(DL, SL) && same(DH, SH);
+    bool SaveBC = isLive(R88::BC);
+    unsigned CostMem = (InPlace ? 0 : 12) + (Kind == Arith ? 11 : 6) * N;
+    unsigned CostBC = (SaveBC ? 4 : 0) + 12 + (Kind == Arith ? 4 : 2) * N;
+    if (CostBC < CostMem) {
+      Scratch Sc(*this, false, true);
+      emit(R88::LDB_M, SH.E);
+      emit(R88::LDC_M, SL.E);
+      for (int64_t I = 0; I != N; ++I) {
+        if (Kind == Left) {
+          emit(R88::ASL_C);
+          emit(R88::ROL_B);
+        } else {
+          if (Kind == Logical) {
+            emit(R88::LSR_B);
+          } else {
+            emitImm(R88::CPB_I, 0x80); // C = the sign
+            emit(R88::ROR_B);
+          }
+          emit(R88::ROR_C);
+        }
+      }
+      emit(R88::STB_M, DH.E);
+      emit(R88::STC_M, DL.E);
+      return;
+    }
+  }
+
   Scratch Sc(*this, true, Variable);
 
   // One step: on A for bytes, in memory for 16 bits
@@ -586,10 +699,8 @@ void R88AsmPrinter::shift(const MachineInstr &MI, bool Wide, bool Variable) {
   if (!Wide) {
     loadA(byteOf(S, 0));
   } else {
-    for (unsigned I = 0; I != 2; ++I) {
-      loadA(byteOf(S, I));
-      storeA(byteOf(D, I));
-    }
+    for (unsigned I = 0; I != 2; ++I)
+      moveByte(byteOf(D, I), byteOf(S, I));
   }
 
   if (!Variable) {
@@ -682,10 +793,20 @@ void R88AsmPrinter::adjustSP(int64_t N) {
     emit(R88::LDA_M, TA->E);
 }
 
+// For measuring code size by pseudo-instruction: llc
+// -r88-annotate-pseudos -show-mc-encoding
+static cl::opt<bool>
+    AnnotatePseudos("r88-annotate-pseudos", cl::Hidden,
+                    cl::desc("Start each pseudo-instruction's expansion "
+                             "with a comment naming it"));
+
 void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
   Cur = MI;
   Pushed = 0;
   unsigned Opc = MI->getOpcode();
+  if (AnnotatePseudos)
+    OutStreamer->emitRawComment(
+        " @" + MF->getSubtarget().getInstrInfo()->getName(Opc));
   auto Op = [&](unsigned I) -> const MachineOperand & {
     return MI->getOperand(I);
   };
@@ -694,10 +815,8 @@ void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
   case R88::LDI8:
   case R88::LDI16: {
     Scratch Sc(*this, true, false);
-    for (unsigned I = 0, N = Opc == R88::LDI16 ? 2 : 1; I != N; ++I) {
-      loadA(byteOf(Op(1), I));
-      storeA(byteOf(Op(0), I));
-    }
+    for (unsigned I = 0, N = Opc == R88::LDI16 ? 2 : 1; I != N; ++I)
+      moveByte(byteOf(Op(0), I), byteOf(Op(1), I));
     return;
   }
   case R88::MOV8:
@@ -743,10 +862,29 @@ void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
       break;
     }
     Scratch Sc(*this, true, false);
+    bool Logic = First == Next;
+    bool Started = false; // Whether a carry is passed on
     for (unsigned I = 0, N = width(Op(0)); I != N; ++I) {
-      loadA(byteOf(Op(1), I));
-      opA(I ? Next : First, byteOf(Op(2), I));
-      storeA(byteOf(Op(0), I));
+      Byte D = byteOf(Op(0), I), L = byteOf(Op(1), I), R = byteOf(Op(2), I);
+      bool Num = R.K == Byte::Imm && !R.E;
+      int64_t V = R.V & 0xff;
+      // Bytes the operand leaves alone, or sets whatever they hold: x+0
+      // (with no carry in), x|0, x^0, x&$FF; x&0, x|$FF
+      if (Num && (Logic || !Started) &&
+          (V == 0 ? First != R88::AND_I : V == 0xff && First == R88::AND_I)) {
+        moveByte(D, L);
+        continue;
+      }
+      if (Num && Logic && (V == 0 ? First == R88::AND_I
+                                  : V == 0xff && First == R88::ORA_I)) {
+        emitImm(R88::LDA_I, V);
+        storeA(D);
+        continue;
+      }
+      loadA(L);
+      opA(Started ? Next : First, R);
+      storeA(D);
+      Started = !Logic;
     }
     return;
   }
@@ -821,18 +959,35 @@ void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
   case R88::SELECT16: {
     Scratch Sc(*this, true, false);
     MCSymbol *True = label(), *End = label();
-    loadA(byteOf(Op(1), 0));
-    emit(R88::JPNZ_R, ref(True));
     unsigned N = width(Op(0));
-    for (unsigned I = 0; I != N; ++I) {
-      loadA(byteOf(Op(3), I));
-      storeA(byteOf(Op(0), I));
-    }
-    emit(R88::JMPR_R, ref(End));
-    place(True);
-    for (unsigned I = 0; I != N; ++I) {
-      loadA(byteOf(Op(2), I));
-      storeA(byteOf(Op(0), I));
+    auto Same = [&](const MachineOperand &S) {
+      for (unsigned I = 0; I != N; ++I)
+        if (!same(byteOf(Op(0), I), byteOf(S, I)))
+          return false;
+      return true;
+    };
+    auto Move = [&](const MachineOperand &S) {
+      for (unsigned I = 0; I != N; ++I)
+        moveByte(byteOf(Op(0), I), byteOf(S, I));
+    };
+    Byte Cond = byteOf(Op(1), 0);
+    if (Cond.K == Byte::RegA)
+      emit(R88::CPAZ); // Z from A
+    else
+      loadA(Cond);
+    if (Same(Op(2))) {
+      // Already the true value: change it only if false
+      emit(R88::JPNZ_R, ref(End));
+      Move(Op(3));
+    } else if (Same(Op(3))) {
+      emit(R88::JMPZ_M, ref(End));
+      Move(Op(2));
+    } else {
+      emit(R88::JPNZ_R, ref(True));
+      Move(Op(3));
+      emit(R88::JMPR_R, ref(End));
+      place(True);
+      Move(Op(2));
     }
     place(End);
     return;
