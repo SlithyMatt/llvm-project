@@ -74,16 +74,22 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
       .clampScalar(0, s16, s64);
   getActionDefinitionsBuilder({G_SDIVREM, G_UDIVREM}).lower();
 
+  // 32- and 64-bit shifts: by a constant, in 16-bit pieces; by a variable,
+  // a call (__ashlsi3, ...), which is far smaller than doing it inline
   getActionDefinitionsBuilder({G_SHL, G_LSHR, G_ASHR})
       .legalFor({{s8, s8}, {s16, s8}})
       .clampScalar(1, s8, s8)
+      .customFor({{s32, s8}, {s64, s8}})
       .widenScalarToNextPow2(0)
-      .clampScalar(0, s8, s16);
+      .clampScalar(0, s8, s64);
+  // Leading zeros of 32 and 64 bits: __clzsi2 and __clzdi2
+  getActionDefinitionsBuilder(G_CTLZ_ZERO_POISON)
+      .customFor({{s32, s32}, {s64, s64}})
+      .lower();
   getActionDefinitionsBuilder({G_ROTL, G_ROTR, G_FSHL, G_FSHR, G_SEXT_INREG,
                                G_ABS, G_SMIN, G_SMAX, G_UMIN, G_UMAX, G_BSWAP,
-                               G_BITREVERSE, G_CTLZ, G_CTLZ_ZERO_POISON,
-                               G_CTTZ, G_CTTZ_ZERO_POISON, G_CTPOP,
-                               G_SCMP, G_UCMP})
+                               G_BITREVERSE, G_CTLZ, G_CTTZ, G_CTTZ_ZERO_POISON,
+                               G_CTPOP, G_SCMP, G_UCMP})
       .lower();
 
   getActionDefinitionsBuilder(G_ICMP)
@@ -149,6 +155,10 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
       .clampScalar(1, s16, s16);
   getActionDefinitionsBuilder({G_FRAME_INDEX, G_GLOBAL_VALUE, G_BLOCK_ADDR})
       .legalFor({p0});
+  // __builtin_align_up and the like: the mask on the pointer's value
+  getActionDefinitionsBuilder(G_PTRMASK)
+      .customFor({{p0, s16}})
+      .clampScalar(1, s16, s16);
 
   getActionDefinitionsBuilder({G_MEMCPY, G_MEMMOVE}).libcall();
   getActionDefinitionsBuilder(G_MEMSET).custom();
@@ -159,6 +169,18 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
                                G_FMA})
       .libcallFor({s32, s64});
   getActionDefinitionsBuilder({G_FNEG, G_FABS, G_FCOPYSIGN}).lower();
+  // libm's functions, which Clang turns into intrinsics: calls to them
+  getActionDefinitionsBuilder(
+      {G_FEXP,   G_FEXP2,     G_FEXP10,   G_FLOG,  G_FLOG2,  G_FLOG10,
+       G_FSIN,   G_FCOS,      G_FTAN,     G_FASIN, G_FACOS,  G_FATAN,
+       G_FATAN2, G_FSINH,     G_FCOSH,    G_FTANH, G_FCEIL,  G_FFLOOR,
+       G_FSQRT,  G_FRINT,     G_FNEARBYINT,        G_FMINNUM, G_FMAXNUM,
+       G_INTRINSIC_TRUNC, G_INTRINSIC_ROUND, G_INTRINSIC_ROUNDEVEN})
+      .libcallFor({s32, s64});
+  getActionDefinitionsBuilder({G_FPOWI, G_FLDEXP})
+      .libcallFor({{s32, s16}, {s64, s16}});
+  // isnan() and the like, on the bits
+  getActionDefinitionsBuilder(G_IS_FPCLASS).lower();
   getActionDefinitionsBuilder(G_FCMP)
       .libcallFor({{s1, s32}, {s1, s64}})
       .clampScalar(0, s1, s1);
@@ -185,6 +207,58 @@ bool R88LegalizerInfo::legalizeCustom(LegalizerHelper &Helper,
     auto *FI = MF.getInfo<R88MachineFunctionInfo>();
     auto Addr = B.buildFrameIndex(LLT::pointer(0, 16), FI->getVarArgsFrameIndex());
     B.buildStore(Addr, MI.getOperand(0).getReg(), **MI.memoperands_begin());
+    MI.eraseFromParent();
+    return true;
+  }
+  case G_PTRMASK: {
+    const LLT s16 = LLT::scalar(16);
+    auto Int = B.buildPtrToInt(s16, MI.getOperand(1).getReg());
+    auto Masked = B.buildAnd(s16, Int, MI.getOperand(2).getReg());
+    B.buildIntToPtr(MI.getOperand(0).getReg(), Masked);
+    MI.eraseFromParent();
+    return true;
+  }
+  case G_SHL:
+  case G_LSHR:
+  case G_ASHR: {
+    MachineRegisterInfo &MRI = *B.getMRI();
+    Register D = MI.getOperand(0).getReg(), X = MI.getOperand(1).getReg(),
+             N = MI.getOperand(2).getReg();
+    LLT Ty = MRI.getType(D);
+    // (the count may be a truncated constant, once it is narrowed to 8 bits)
+    if (getIConstantVRegValWithLookThrough(N, MRI))
+      return Helper.narrowScalar(MI, 0, Ty.divide(2)) ==
+             LegalizerHelper::Legalized;
+    bool Wide = Ty.getSizeInBits() == 64;
+    const char *Name = MI.getOpcode() == G_SHL    ? (Wide ? "__ashldi3" : "__ashlsi3")
+                       : MI.getOpcode() == G_LSHR ? (Wide ? "__lshrdi3" : "__lshrsi3")
+                                                  : (Wide ? "__ashrdi3" : "__ashrsi3");
+    LLVMContext &Ctx = MF.getFunction().getContext();
+    Type *T = IntegerType::get(Ctx, Ty.getSizeInBits());
+    Type *Int = IntegerType::get(Ctx, 16);
+    // The count is an int, as libgcc's word-sized shift_count_type
+    Register N16 = B.buildZExt(LLT::scalar(16), N).getReg(0);
+    if (Helper.createLibcall(Name, {D, T, 0}, {{X, T, 0}, {N16, Int, 1}},
+                             CallingConv::C, LocObserver, &MI) !=
+        LegalizerHelper::Legalized)
+      return false;
+    MI.eraseFromParent();
+    return true;
+  }
+  case G_CTLZ_ZERO_POISON: {
+    MachineRegisterInfo &MRI = *B.getMRI();
+    Register D = MI.getOperand(0).getReg(), X = MI.getOperand(1).getReg();
+    unsigned W = MRI.getType(X).getSizeInBits();
+    LLVMContext &Ctx = MF.getFunction().getContext();
+    Type *Int = IntegerType::get(Ctx, 16);
+    // libgcc's __clzsi2 and __clzdi2 return an int
+    Register R = MRI.createGenericVirtualRegister(LLT::scalar(16));
+    if (Helper.createLibcall(W == 64 ? "__clzdi2" : "__clzsi2", {R, Int, 0},
+                             {{X, IntegerType::get(Ctx, W), 0}},
+                             CallingConv::C, LocObserver, &MI) !=
+        LegalizerHelper::Legalized)
+      return false;
+    B.buildZExt(D, R);
     MI.eraseFromParent();
     return true;
   }

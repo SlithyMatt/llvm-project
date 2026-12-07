@@ -24,6 +24,9 @@ typedef long long CMP_RESULT;
 #elif __AVR__
 // AVR uses a single byte for the return value.
 typedef char CMP_RESULT;
+#elif defined(__R88__)
+// Rocket88 GCC's libgcc_cmp_return is its 16-bit word: int.
+typedef int CMP_RESULT;
 #else
 // Otherwise the comparison functions return long.
 typedef long CMP_RESULT;

@@ -131,8 +131,42 @@ void r88::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   TC.AddFilePathLibArgs(Args, Files);
   AddLinkerInputs(TC, Inputs, Args, Files, JA);
   if (!Args.hasArg(options::OPT_nostdlib, options::OPT_nodefaultlibs) &&
-      !Relocatable)
+      !Relocatable) {
+    // The C library (picolibc, with libm in libc.a), the board's library
+    // (libmisterocket, whose __r88_putc and __r88_board_init take the place
+    // of libr88rt's and the scripts' defaults) and r88rt, with the soft
+    // float, in a group: libc needs r88rt's helpers
+    Files.push_back("--start-group");
+    if (!Args.hasArg(options::OPT_nolibc))
+      Files.push_back("-lc");
+    if (StringRef(B->Name) == "misterocket")
+      Files.push_back("-lmisterocket");
     Files.push_back("-lr88rt");
+    Files.push_back("--end-group");
+  }
+
+  // picolibc's printf and scanf are the integer ones unless
+  // -DPICOLIBC_FLOAT_PRINTF_SCANF and the like pick others, as picolibc's
+  // own GCC specs do
+  static const struct {
+    const char *Macro;
+    const char *Variant;
+  } PrintfVariants[] = {{"PICOLIBC_DOUBLE_PRINTF_SCANF", "d"},
+                        {"PICOLIBC_FLOAT_PRINTF_SCANF", "f"},
+                        {"PICOLIBC_LONG_LONG_PRINTF_SCANF", "l"},
+                        {"PICOLIBC_INTEGER_PRINTF_SCANF", "i"},
+                        {"PICOLIBC_MINIMAL_PRINTF_SCANF", "m"}};
+  if (!Relocatable)
+    for (const Arg *A : Args.filtered(options::OPT_D))
+      for (const auto &V : PrintfVariants)
+        if (StringRef(A->getValue()).split('=').first == V.Macro) {
+          Files.insert(Files.begin(),
+                       Args.MakeArgString(Twine("--defsym=vfprintf=__") +
+                                          V.Variant + "_vfprintf"));
+          Files.insert(Files.begin(),
+                       Args.MakeArgString(Twine("--defsym=vfscanf=__") +
+                                          V.Variant + "_vfscanf"));
+        }
 
   // The linker script: the user's, or the board's, or r88-bank's
   const char *Script = nullptr;
@@ -142,7 +176,10 @@ void r88::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                                 B->Name + ".ld");
     SmallString<128> PackerPath(BSPDir);
     llvm::sys::path::append(PackerPath, "r88-bank");
-    if (B->Banked && llvm::sys::fs::can_execute(PackerPath)) {
+    // Nothing to place without input files (-Wl,--version, ...)
+    bool HasFiles = llvm::any_of(
+        Inputs, [](const InputInfo &I) { return I.isFilename(); });
+    if (B->Banked && HasFiles && llvm::sys::fs::can_execute(PackerPath)) {
       Script = C.addTempFile(
           Args.MakeArgString(D.GetTemporaryPath("r88-bank", "ld")));
       ArgStringList BankArgs = {"--board", B->Name, "-o", Script};

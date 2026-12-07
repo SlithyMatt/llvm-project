@@ -20,6 +20,8 @@
 #include "llvm/CodeGen/GlobalISel/InstructionSelect.h"
 #include "llvm/CodeGen/GlobalISel/Legalizer.h"
 #include "llvm/CodeGen/GlobalISel/RegBankSelect.h"
+#include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/InitializePasses.h"
@@ -65,6 +67,43 @@ MachineFunctionInfo *R88TargetMachine::createMachineFunctionInfo(
 }
 
 namespace {
+// Debug values that the legalizer left on a value it split up (a 32- or
+// 64-bit one, whose definition is gone) become undefined ones: no register
+// bank is that wide, and RegBankSelect would fail on them.
+class R88DebugValueCleanup : public MachineFunctionPass {
+public:
+  static char ID;
+  R88DebugValueCleanup() : MachineFunctionPass(ID) {}
+  StringRef getPassName() const override {
+    return "R88 debug values on split values";
+  }
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesCFG();
+    MachineFunctionPass::getAnalysisUsage(AU);
+  }
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    MachineRegisterInfo &MRI = MF.getRegInfo();
+    bool Changed = false;
+    for (MachineBasicBlock &MBB : MF)
+      for (MachineInstr &MI : MBB) {
+        if (!MI.isDebugValue())
+          continue;
+        for (MachineOperand &MO : MI.debug_operands()) {
+          if (!MO.isReg() || !MO.getReg().isVirtual())
+            continue;
+          LLT Ty = MRI.getType(MO.getReg());
+          if (!MRI.getVRegDef(MO.getReg()) ||
+              (Ty.isValid() && Ty.getSizeInBits() > 16)) {
+            MO.setReg(Register());
+            Changed = true;
+          }
+        }
+      }
+    return Changed;
+  }
+};
+char R88DebugValueCleanup::ID = 0;
+
 class R88PassConfig : public TargetPassConfig {
 public:
   R88PassConfig(R88TargetMachine &TM, PassManagerBase &PM)
@@ -83,6 +122,7 @@ public:
     return false;
   }
   bool addRegBankSelect() override {
+    addPass(new R88DebugValueCleanup());
     addPass(new RegBankSelect());
     return false;
   }

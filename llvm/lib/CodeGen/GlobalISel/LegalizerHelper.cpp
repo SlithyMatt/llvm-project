@@ -1182,12 +1182,15 @@ LegalizerHelper::createFCMPLibcall(MachineInstr &MI,
   const auto BuildLibcall = [&](const RTLIB::Libcall Libcall,
                                 const CmpInst::Predicate ICmpPred,
                                 const DstOp &Res) -> Register {
-    // FCMP libcall always returns an i32, and needs an ICMP with #0.
-    LLT TempLLT = LLT::integer(32);
+    // FCMP libcall returns the target's comparison result type (an i32
+    // unless it says otherwise), and needs an ICMP with #0.
+    const TargetLowering &TLI = *MF.getSubtarget().getTargetLowering();
+    unsigned RetBits = MVT(TLI.getCmpLibcallReturnType()).getSizeInBits();
+    LLT TempLLT = LLT::integer(RetBits);
     Register Temp = MRI.createGenericVirtualRegister(TempLLT);
     // Generate libcall, holding result in Temp
     const auto Status = createLibcall(
-        Libcall, {Temp, Type::getInt32Ty(Ctx), 0},
+        Libcall, {Temp, Type::getIntNTy(Ctx, RetBits), 0},
         {{Cmp->getLHSReg(), OpType, 0}, {Cmp->getRHSReg(), OpType, 1}},
         LocObserver, &MI);
     if (Status != Legalized)

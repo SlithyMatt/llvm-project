@@ -27,6 +27,12 @@ public:
   // No jump tables yet: a switch becomes compares and branches
   bool areJTsAllowed(const Function *Fn) const override { return false; }
 
+  // Soft float's comparisons (__eqsf2, ...) return an int, as libgcc's
+  // word-sized CMPtype does
+  MVT::SimpleValueType getCmpLibcallReturnType() const override {
+    return MVT::i16;
+  }
+
   // Inline asm: "r" is a pseudo-register, printed as its address (__rN),
   // and "a" is A
   ConstraintType getConstraintType(StringRef Constraint) const override;
