@@ -138,6 +138,7 @@ private:
   void setFromFlag(Flag F, const MachineOperand &D);
   void shift(const MachineInstr &MI, bool Wide, bool Variable);
   void adjustSP(int64_t N);
+  void frameAccess(const MachineInstr &MI);
 };
 
 } // namespace
@@ -507,13 +508,18 @@ R88AsmPrinter::Flag R88AsmPrinter::compare(const MachineOperand &A,
     if (!Wide) {
       loadA(byteOf(*L, 0));
       opA(R88::SUB_I, byteOf(*R, 0));
+    } else if (R->isImm() && (R->getImm() & 0xffff) == 0) {
+      loadA(byteOf(*L, 0));
+      opA(R88::ORA_I, byteOf(*L, 1));
     } else {
+      // Z only if both bytes are equal
+      MCSymbol *Done = label();
       loadA(byteOf(*L, 0));
       opA(R88::XOR_I, byteOf(*R, 0));
-      emit(R88::LDB_A);
+      emit(R88::JPNZ_R, ref(Done));
       loadA(byteOf(*L, 1));
       opA(R88::XOR_I, byteOf(*R, 1));
-      emit(R88::ORA_B);
+      place(Done);
     }
     return P == CmpInst::ICMP_EQ ? FZ : FNZ;
   default:
@@ -573,9 +579,12 @@ void R88AsmPrinter::setFromFlag(Flag F, const MachineOperand &D) {
     emitImm(R88::CPA_I, 1);
   }
   emit(R88::LDAZ); // Keeps C
-  emit(R88::ROL_A);
-  if (F == FZ || F == FNC)
-    emitImm(R88::XOR_I, 1);
+  if (F == FZ || F == FNC) {
+    emit(R88::SBCZ); // 0 - C: 0 or $FF
+    emit(R88::INC_A);
+  } else {
+    emit(R88::ROL_A);
+  }
   storeA(byteOf(D, 0));
 }
 
@@ -744,6 +753,78 @@ void R88AsmPrinter::shift(const MachineInstr &MI, bool Wide, bool Variable) {
   }
   if (!Wide)
     storeA(byteOf(D, 0));
+}
+
+// How many bytes addToBC(Off) takes
+static unsigned addToBCSize(int64_t Off) {
+  Off &= 0xffff;
+  if (Off <= 6)
+    return Off;
+  if (Off >= 0xfffa)
+    return 0x10000 - Off;
+  return Off >> 8 ? 8 : 7;
+}
+
+static cl::opt<bool>
+    InlineFrameAccess("r88-inline-frame-access", cl::Hidden,
+                      cl::desc("Reach stack slots inline, never through "
+                               "__r88_ldf and the like"));
+
+// LD8F, LD16F, ST8F, ST16F: inline, or through runtime/frame.s's
+// __r88_ldf and the like when a call is shorter. They take the slot's
+// offset plus what they push, at most 255.
+void R88AsmPrinter::frameAccess(const MachineInstr &MI) {
+  unsigned Opc = MI.getOpcode();
+  bool Load = Opc == R88::LD8F || Opc == R88::LD16F;
+  bool Wide = Opc == R88::LD16F || Opc == R88::ST16F;
+  // The value, then the slot and the offset in it
+  const MachineOperand &V = MI.getOperand(0);
+  int64_t Slot = MI.getOperand(1).getImm() + MI.getOperand(2).getImm();
+  Scratch Sc(*this, true, true);
+  int64_t Off = Slot + Pushed;
+  // Inline: LBCS, the add, and per byte the access and a load or store
+  // (3 bytes), with an INC BC between
+  unsigned Inline = 1 + addToBCSize(Off) + (Wide ? 9 : 4);
+  // A call: the offset (2), JSR (3), and the value moved (3 a byte)
+  unsigned Call = 5 + (Wide ? 6 : 3);
+  int64_t Extra = Load ? 2 : Wide ? 4 : 3;
+  if (!InlineFrameAccess && Call < Inline && Off >= 0 && Off + Extra <= 255) {
+    const char *Name = Load ? (Wide ? "__r88_ldf" : "__r88_ldf8")
+                            : (Wide ? "__r88_stf" : "__r88_stf8");
+    const MCExpr *Fn = ref(OutContext.getOrCreateSymbol(Name));
+    if (Load) {
+      emitImm(R88::LDA_I, Off + Extra);
+      emit(R88::JSR_M, Fn);
+      if (Wide) {
+        emit(R88::STC_M, byteOf(V, 0).E);
+        emit(R88::STB_M, byteOf(V, 1).E);
+      } else {
+        storeA(byteOf(V, 0));
+      }
+    } else if (Wide) {
+      emit(R88::LDC_M, byteOf(V, 0).E);
+      emit(R88::LDB_M, byteOf(V, 1).E);
+      emitImm(R88::LDA_I, Off + Extra);
+      emit(R88::JSR_M, Fn);
+    } else {
+      loadA(byteOf(V, 0));
+      emitImm(R88::LDC_I, Off + Extra);
+      emit(R88::JSR_M, Fn);
+    }
+    return;
+  }
+  pointBCAtStack(Slot);
+  for (unsigned I = 0, N = Wide ? 2 : 1; I != N; ++I) {
+    if (I)
+      emit(R88::INC_BC);
+    if (Load) {
+      emit(R88::LDA_IBC);
+      storeA(byteOf(V, I));
+    } else {
+      loadA(byteOf(V, I));
+      emit(R88::STA_IBC);
+    }
+  }
 }
 
 // SP += N, keeping A and BC: in the prologue they may hold arguments, and
@@ -948,7 +1029,9 @@ void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
 
   case R88::SETCC8:
   case R88::SETCC16: {
-    Scratch Sc(*this, true, true);
+    // B holds a byte of a signed comparison
+    Scratch Sc(*this, true,
+               CmpInst::isSigned(CmpInst::Predicate(Op(3).getImm())));
     Flag F = compare(Op(1), Op(2), CmpInst::Predicate(Op(3).getImm()),
                      Opc == R88::SETCC16);
     setFromFlag(F, Op(0));
@@ -1038,29 +1121,10 @@ void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
   case R88::LD8F:
-  case R88::LD16F: {
-    Scratch Sc(*this, true, true);
-    pointBCAtStack(Op(1).getImm() + Op(2).getImm());
-    for (unsigned I = 0, N = width(Op(0)); I != N; ++I) {
-      if (I)
-        emit(R88::INC_BC);
-      emit(R88::LDA_IBC);
-      storeA(byteOf(Op(0), I));
-    }
-    return;
-  }
+  case R88::LD16F:
   case R88::ST8F:
-  case R88::ST16F: {
-    Scratch Sc(*this, true, true);
-    pointBCAtStack(Op(1).getImm() + Op(2).getImm());
-    for (unsigned I = 0, N = width(Op(0)); I != N; ++I) {
-      if (I)
-        emit(R88::INC_BC);
-      loadA(byteOf(Op(0), I));
-      emit(R88::STA_IBC);
-    }
-    return;
-  }
+  case R88::ST16F:
+    return frameAccess(*MI);
   case R88::FRAMEADDR: {
     Scratch Sc(*this, true, true);
     pointBCAtStack(Op(1).getImm() + Op(2).getImm());
