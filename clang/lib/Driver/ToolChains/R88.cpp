@@ -15,6 +15,7 @@
 #include "llvm/Option/ArgList.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 
 using namespace clang::driver;
 using namespace clang::driver::toolchains;
@@ -190,9 +191,19 @@ void r88::Linker::ConstructJob(Compilation &C, const JobAction &JA,
         BankArgs.push_back(A->getValue());
       }
       BankArgs.append(Files.begin(), Files.end());
-      C.addCommand(std::make_unique<Command>(
-          JA, this->Packer, ResponseFileSupport::None(),
-          Args.MakeArgString(PackerPath), BankArgs, Inputs, Output));
+      const char *Exec = Args.MakeArgString(PackerPath);
+#ifdef _WIN32
+      // r88-bank is a Python script, which Windows can't execute: run it with
+      // %R88_PYTHON%, or python.exe from PATH, as bsp/r88-ld-win.c does
+      BankArgs.insert(BankArgs.begin(), Exec);
+      std::optional<std::string> Python =
+          llvm::sys::Process::GetEnv("R88_PYTHON");
+      Exec = Args.MakeArgString(Python ? *Python
+                                       : TC.GetProgramPath("python.exe"));
+#endif
+      C.addCommand(std::make_unique<Command>(JA, this->Packer,
+                                             ResponseFileSupport::None(), Exec,
+                                             BankArgs, Inputs, Output));
     }
   }
 

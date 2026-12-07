@@ -9,6 +9,7 @@
 #ifndef LLVM_LIB_TARGET_R88_MCTARGETDESC_R88MCTARGETDESC_H
 #define LLVM_LIB_TARGET_R88_MCTARGETDESC_R88MCTARGETDESC_H
 
+#include <cstdint>
 #include <memory>
 
 namespace llvm {
