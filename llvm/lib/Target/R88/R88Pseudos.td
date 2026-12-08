@@ -29,7 +29,12 @@ class R88Pseudo<dag outs, dag ins> : R88Inst<outs, ins, ""> {
   let Size = 0;
 }
 
-let isReMaterializable = 1, isAsCheapAsAMove = 1 in {
+// No def of P, though the expansion leaves the flags undefined like any
+// pseudo's: P is reserved and nothing reads it between pseudos, and
+// TargetInstrInfo won't rematerialize an instruction that defines a
+// physical register. Without this, constants were spilled to the frame
+// and reloaded rather than built again where they are used.
+let isReMaterializable = 1, isAsCheapAsAMove = 1, Defs = []<Register> in {
 def LDI8 : R88Pseudo<(outs Imag8:$d), (ins anyop:$v)>;
 def LDI16 : R88Pseudo<(outs Imag16:$d), (ins anyop:$v)>;
 }
