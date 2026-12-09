@@ -131,7 +131,7 @@ private:
   bool moveByteDirect(const Byte &D, const Byte &S);
   void moveByte(const Byte &D, const Byte &S);
   void copyPhys(MCRegister D, MCRegister S);
-  enum Flag { FZ, FNZ, FC, FNC };
+  enum Flag { FZ, FNZ, FC, FNC, FN, FNN }; // FN: S set (minus)
   Flag compare(const MachineOperand &A, const MachineOperand &B,
                CmpInst::Predicate P, bool Wide);
   void branchIf(Flag F, MCSymbol *Target);
@@ -534,23 +534,20 @@ R88AsmPrinter::Flag R88AsmPrinter::compare(const MachineOperand &A,
   bool Less = P == CmpInst::ICMP_ULT || P == CmpInst::ICMP_SLT ||
               P == CmpInst::ICMP_UGT || P == CmpInst::ICMP_SGT;
   unsigned N = Wide ? 2 : 1;
-  // The subtraction's borrow (C) is the unsigned l < r; for signed, the
-  // high bytes are compared with their sign bits flipped
+  // The subtraction's borrow (C) is the unsigned l < r. Signed, l < r is
+  // S xor V after it: where V is set, flipping bit 7 of the difference's
+  // high byte makes S the answer.
   for (unsigned I = 0; I != N; ++I) {
-    unsigned Op = I ? R88::SBC_I : R88::SUB_I;
-    if (Signed && I == N - 1) {
-      loadA(byteOf(*R, I));
-      emitImm(R88::XOR_I, 0x80);
-      emit(R88::LDB_A);
-      loadA(byteOf(*L, I));
-      emitImm(R88::XOR_I, 0x80);
-      emit(formOf(Op, Byte::RegB));
-    } else {
-      loadA(byteOf(*L, I));
-      opA(Op, byteOf(*R, I));
-    }
+    loadA(byteOf(*L, I));
+    opA(I ? R88::SBC_I : R88::SUB_I, byteOf(*R, I));
   }
-  return Less ? FC : FNC;
+  if (!Signed)
+    return Less ? FC : FNC;
+  MCSymbol *NoOverflow = label();
+  emit(R88::JPVC_R, ref(NoOverflow));
+  emitImm(R88::XOR_I, 0x80);
+  place(NoOverflow);
+  return Less ? FN : FNN;
 }
 
 // Jump to Target if the flag says so
@@ -560,11 +557,17 @@ void R88AsmPrinter::branchIf(Flag F, MCSymbol *Target) {
     return emit(R88::JMPZ_M, ref(Target));
   case FC:
     return emit(R88::JMPC_M, ref(Target));
+  case FN:
+    return emit(R88::JMPN_M, ref(Target));
   case FNZ:
-  case FNC: {
+  case FNC:
+  case FNN: {
     // Only relative forms for these: skip over a jump instead
     MCSymbol *Skip = label();
-    emit(F == FNZ ? R88::JMPZ_M : R88::JMPC_M, ref(Skip));
+    emit(F == FNZ   ? R88::JMPZ_M
+         : F == FNC ? R88::JMPC_M
+                    : R88::JMPN_M,
+         ref(Skip));
     emit(R88::JMP_M, ref(Target));
     place(Skip);
     return;
@@ -574,6 +577,11 @@ void R88AsmPrinter::branchIf(Flag F, MCSymbol *Target) {
 
 // D = the flag, as 0 or 1
 void R88AsmPrinter::setFromFlag(Flag F, const MachineOperand &D) {
+  if (F == FN || F == FNN) {
+    // S is bit 7 of A: into C
+    emit(R88::ASL_A);
+    F = F == FN ? FC : FNC;
+  }
   if (F == FZ || F == FNZ) {
     // A holds what was compared with 0: C = (A != 0)
     emitImm(R88::CPA_I, 1);
@@ -1029,9 +1037,7 @@ void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
 
   case R88::SETCC8:
   case R88::SETCC16: {
-    // B holds a byte of a signed comparison
-    Scratch Sc(*this, true,
-               CmpInst::isSigned(CmpInst::Predicate(Op(3).getImm())));
+    Scratch Sc(*this, true, false);
     Flag F = compare(Op(1), Op(2), CmpInst::Predicate(Op(3).getImm()),
                      Opc == R88::SETCC16);
     setFromFlag(F, Op(0));

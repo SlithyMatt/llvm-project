@@ -161,11 +161,11 @@
 {3, 0}, // $9D sbc abs16
 {1, 0}, // $9E sbc (bc)
 {1, 0}, // $9F dec a
-{1, 1}, // $A0 nop -
+{1, 0}, // $A0 lda p
 {1, 0}, // $A1 lsr a
 {1, 0}, // $A2 lsr b
 {1, 0}, // $A3 lsr c
-{2, 1}, // $A4 nop #imm8
+{2, 0}, // $A4 jpvs rel8
 {3, 0}, // $A5 lsr abs16
 {1, 0}, // $A6 lsr (bc)
 {1, 0}, // $A7 dec b
@@ -173,7 +173,7 @@
 {1, 0}, // $A9 ror a
 {1, 0}, // $AA ror b
 {1, 0}, // $AB ror c
-{2, 1}, // $AC nop #imm8
+{2, 0}, // $AC jpvc rel8
 {3, 0}, // $AD ror abs16
 {1, 0}, // $AE ror (bc)
 {1, 0}, // $AF dec c

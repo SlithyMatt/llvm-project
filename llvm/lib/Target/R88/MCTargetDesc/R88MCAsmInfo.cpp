@@ -83,7 +83,7 @@ bool R88MCAsmInfo::evaluateAsRelocatableImpl(const MCSpecifierExpr &Expr,
 }
 
 bool R88MCAsmInfo::isValidUnquotedName(StringRef Name) const {
-  for (const char *Reserved : {"a", "b", "c", "bc", "dd", "ee", "lo", "hi", "page"})
+  for (const char *Reserved : {"a", "b", "c", "p", "bc", "dd", "ee", "lo", "hi", "page"})
     if (Name.equals_insensitive(Reserved))
       return false;
   return MCAsmInfoELF::isValidUnquotedName(Name);

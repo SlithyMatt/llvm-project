@@ -185,15 +185,24 @@ def SBC_I : R88I2<0x9C, (ins imm8:$v), "sbc\t$v">;
 def SBC_M : R88I3<0x9D, (ins addr16:$v), "sbc\t$v">;
 def SBC_IBC : R88I1<0x9E, "sbc\t(bc)">;
 def DEC_A : R88I1<0x9F, "dec\ta">;
+def LDA_P : R88I1<0xA0, "lda\tp">;
 def LSR_A : R88I1<0xA1, "lsr\ta">;
 def LSR_B : R88I1<0xA2, "lsr\tb">;
 def LSR_C : R88I1<0xA3, "lsr\tc">;
+def JPVS_R : R88I2<0xA4, (ins brtarget8:$v), "jpvs\t$v"> {
+  let isBranch = 1;
+  let isTerminator = 1;
+}
 def LSR_M : R88I3<0xA5, (ins addr16:$v), "lsr\t$v">;
 def LSR_IBC : R88I1<0xA6, "lsr\t(bc)">;
 def DEC_B : R88I1<0xA7, "dec\tb">;
 def ROR_A : R88I1<0xA9, "ror\ta">;
 def ROR_B : R88I1<0xAA, "ror\tb">;
 def ROR_C : R88I1<0xAB, "ror\tc">;
+def JPVC_R : R88I2<0xAC, (ins brtarget8:$v), "jpvc\t$v"> {
+  let isBranch = 1;
+  let isTerminator = 1;
+}
 def ROR_M : R88I3<0xAD, (ins addr16:$v), "ror\t$v">;
 def ROR_IBC : R88I1<0xAE, "ror\t(bc)">;
 def DEC_C : R88I1<0xAF, "dec\tc">;

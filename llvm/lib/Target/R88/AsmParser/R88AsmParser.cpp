@@ -243,7 +243,7 @@ bool R88AsmParser::parseOperand(OperandVector &Operands) {
     }
   }
 
-  // a, b, c, bc, dd, ee: alone, since a label can have one of these names
+  // a, b, c, p, bc, dd, ee: alone, since a label can have one of these names
   // only where an address can't be
   if (Lexer.is(AsmToken::Identifier) &&
       Lexer.peekTok().is(AsmToken::EndOfStatement)) {
@@ -251,6 +251,7 @@ bool R88AsmParser::parseOperand(OperandVector &Operands) {
                        .Case("a", R88::A)
                        .Case("b", R88::B)
                        .Case("c", R88::C)
+                       .Case("p", R88::P)
                        .Case("bc", R88::BC)
                        .Case("dd", R88::DD)
                        .Case("ee", R88::EE)
