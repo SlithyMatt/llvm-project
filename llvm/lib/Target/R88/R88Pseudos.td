@@ -83,8 +83,8 @@ def ZEXT16 : R88Pseudo<(outs Imag16:$d), (ins Imag8:$s)>;
 def SEXT16 : R88Pseudo<(outs Imag16:$d), (ins Imag8:$s)>;
 
 // d = cc(a, b) ? 1 : 0, with cc a CmpInst::Predicate
-def SETCC8 : R88Pseudo<(outs Imag8:$d), (ins Imag8:$a, Imag8:$b, condcode:$cc)>;
-def SETCC16 : R88Pseudo<(outs Imag8:$d), (ins Imag16:$a, Imag16:$b, condcode:$cc)>;
+def SETCC8 : R88Pseudo<(outs Imag8:$d), (ins Imag8:$a, anyop:$b, condcode:$cc)>;
+def SETCC16 : R88Pseudo<(outs Imag8:$d), (ins Imag16:$a, anyop:$b, condcode:$cc)>;
 
 // d = c ? t : f
 def SELECT8 : R88Pseudo<(outs Imag8:$d), (ins Imag8:$c, Imag8:$t, Imag8:$f)>;
@@ -125,8 +125,8 @@ def ADJSP : R88Pseudo<(outs), (ins anyop:$n)>;
 let isTerminator = 1, isBranch = 1 in {
 let isBarrier = 1 in
 def BR : R88Pseudo<(outs), (ins brtarget:$t)>;
-def BRCC8 : R88Pseudo<(outs), (ins Imag8:$a, Imag8:$b, condcode:$cc, brtarget:$t)>;
-def BRCC16 : R88Pseudo<(outs), (ins Imag16:$a, Imag16:$b, condcode:$cc, brtarget:$t)>;
+def BRCC8 : R88Pseudo<(outs), (ins Imag8:$a, anyop:$b, condcode:$cc, brtarget:$t)>;
+def BRCC16 : R88Pseudo<(outs), (ins Imag16:$a, anyop:$b, condcode:$cc, brtarget:$t)>;
 def BRNZ : R88Pseudo<(outs), (ins Imag8:$c, brtarget:$t)>;
 def BRZ : R88Pseudo<(outs), (ins Imag8:$c, brtarget:$t)>;
 }

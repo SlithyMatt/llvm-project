@@ -51,6 +51,8 @@ private:
   bool constrain(Register R) const;
   bool constrainAll(MachineInstr &I) const;
   std::optional<int64_t> constantOf(Register R) const;
+  bool normalizeZeroCompare(Register &A, Register &B,
+                            CmpInst::Predicate Pred) const;
   MachineInstrBuilder build(MachineInstr &I, unsigned Opc) const {
     return BuildMI(*I.getParent(), I, I.getDebugLoc(), TII.get(Opc));
   }
@@ -91,6 +93,21 @@ std::optional<int64_t> R88InstructionSelector::constantOf(Register R) const {
   if (auto V = getIConstantVRegValWithLookThrough(R, *MRI))
     return V->Value.getSExtValue();
   return std::nullopt;
+}
+
+bool R88InstructionSelector::normalizeZeroCompare(Register &A, Register &B,
+                                                  CmpInst::Predicate Pred) const {
+  if (Pred != CmpInst::ICMP_EQ && Pred != CmpInst::ICMP_NE)
+    return false;
+  std::optional<int64_t> ConstantA = constantOf(A);
+  std::optional<int64_t> ConstantB = constantOf(B);
+  bool ZeroA = ConstantA && *ConstantA == 0;
+  bool ZeroB = ConstantB && *ConstantB == 0;
+  if (!ZeroA && !ZeroB)
+    return false;
+  if (!ZeroB)
+    std::swap(A, B);
+  return true;
 }
 
 bool R88InstructionSelector::finish(MachineInstrBuilder MIB,
@@ -209,6 +226,17 @@ bool R88InstructionSelector::selectBrCond(MachineInstr &I) const {
   if (Def && Def->getOpcode() == G_ICMP && MRI->hasOneNonDBGUse(C)) {
     Register A = Def->getOperand(2).getReg();
     Register B = Def->getOperand(3).getReg();
+    CmpInst::Predicate Pred =
+        CmpInst::Predicate(Def->getOperand(1).getPredicate());
+    if (normalizeZeroCompare(A, B, Pred)) {
+      unsigned Opc = isWide(*MRI, A) ? R88::BRCC16 : R88::BRCC8;
+      return finish(build(I, Opc)
+                        .addUse(A)
+                        .addImm(0)
+                        .addImm(Pred)
+                        .addMBB(Target),
+                    I);
+    }
     unsigned Opc = isWide(*MRI, A) ? R88::BRCC16 : R88::BRCC8;
     return finish(build(I, Opc)
                       .addUse(A)
@@ -321,12 +349,24 @@ bool R88InstructionSelector::select(MachineInstr &I) {
 
   case G_ICMP: {
     Register A = I.getOperand(2).getReg();
+    Register B = I.getOperand(3).getReg();
+    CmpInst::Predicate Pred =
+        CmpInst::Predicate(I.getOperand(1).getPredicate());
+    if (normalizeZeroCompare(A, B, Pred)) {
+      unsigned Opc = isWide(*MRI, A) ? R88::SETCC16 : R88::SETCC8;
+      return finish(build(I, Opc)
+                        .addDef(I.getOperand(0).getReg())
+                        .addUse(A)
+                        .addImm(0)
+                        .addImm(Pred),
+                    I);
+    }
     unsigned Opc = isWide(*MRI, A) ? R88::SETCC16 : R88::SETCC8;
     return finish(build(I, Opc)
                       .addDef(I.getOperand(0).getReg())
                       .addUse(A)
-                      .addUse(I.getOperand(3).getReg())
-                      .addImm(I.getOperand(1).getPredicate()),
+                      .addUse(B)
+                      .addImm(Pred),
                   I);
   }
   case G_SELECT: {

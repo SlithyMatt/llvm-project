@@ -539,9 +539,14 @@ R88AsmPrinter::Flag R88AsmPrinter::compare(const MachineOperand &A,
   switch (P) {
   case CmpInst::ICMP_EQ:
   case CmpInst::ICMP_NE:
+    if (L->isImm() && L->getImm() == 0 &&
+        !(R->isImm() && R->getImm() == 0))
+      std::swap(L, R);
     if (!Wide) {
-      loadA(byteOf(*L, 0));
-      opA(R88::SUB_I, byteOf(*R, 0));
+      Byte Left = byteOf(*L, 0);
+      loadA(Left);
+      if (!(R->isImm() && R->getImm() == 0 && Left.K != Byte::RegA))
+        opA(R88::SUB_I, byteOf(*R, 0));
     } else if (R->isImm() && (R->getImm() & 0xffff) == 0) {
       loadA(byteOf(*L, 0));
       opA(R88::ORA_I, byteOf(*L, 1));
