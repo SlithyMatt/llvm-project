@@ -69,23 +69,31 @@ public:
 
   bool mayNeedRelaxation(unsigned Opcode, ArrayRef<MCOperand> Operands,
                          const MCSubtargetInfo &STI) const override {
+    if (Opcode == R88::JMPR_R || Opcode == R88::JSRR_R)
+      return true;
     const R88::ZeroForm *Z = R88::getZeroForm(Opcode);
     return Z && Z->Relax == Opcode;
   }
 
-  // A #imm8 instruction starts in its Zero form; it needs the #imm8 form
-  // unless its operand comes out exactly 0, which is gas's rule.
   bool fixupNeedsRelaxationAdvanced(const MCFragment &, const MCFixup &Fixup,
                                     const MCValue &Target, uint64_t Value,
                                     bool Resolved) const override {
-    if (Fixup.getKind() != R88::fixup_r88_zero)
-      return false;
-    return !Resolved || Value != 0 || R88::isPage(Target.getSpecifier());
+    if (Fixup.getKind() == R88::fixup_r88_pcrel8)
+      return !Resolved || static_cast<int64_t>(Value) < -128 ||
+             static_cast<int64_t>(Value) > 127;
+    if (Fixup.getKind() == R88::fixup_r88_zero)
+      return !Resolved || Value != 0 || R88::isPage(Target.getSpecifier());
+    return false;
   }
 
   void relaxInstruction(MCInst &Inst,
                         const MCSubtargetInfo &STI) const override {
-    Inst.setOpcode(R88::getZeroForm(Inst.getOpcode())->Imm);
+    if (Inst.getOpcode() == R88::JMPR_R)
+      Inst.setOpcode(R88::JMP_M);
+    else if (Inst.getOpcode() == R88::JSRR_R)
+      Inst.setOpcode(R88::JSR_M);
+    else
+      Inst.setOpcode(R88::getZeroForm(Inst.getOpcode())->Imm);
   }
 
   bool writeNopData(raw_ostream &OS, uint64_t Count,

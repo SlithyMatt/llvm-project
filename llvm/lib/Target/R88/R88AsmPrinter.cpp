@@ -602,7 +602,7 @@ void R88AsmPrinter::branchIf(Flag F, MCSymbol *Target) {
          : F == FNC ? R88::JMPC_M
                     : R88::JMPN_M,
          ref(Skip));
-    emit(R88::JMP_M, ref(Target));
+    emit(R88::JMPR_R, ref(Target));
     place(Skip);
     return;
   }
@@ -1240,7 +1240,7 @@ void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
 
   case R88::BR:
     if (!MI->getParent()->isLayoutSuccessor(Op(0).getMBB()))
-      emit(R88::JMP_M, ref(Op(0).getMBB()->getSymbol()));
+      emit(R88::JMPR_R, ref(Op(0).getMBB()->getSymbol()));
     return;
   case R88::BRCC8:
   case R88::BRCC16: {

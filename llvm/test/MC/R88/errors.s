@@ -19,7 +19,7 @@
 	lda #lo(hi(x))
 .else
 ; OBJ: [[#@LINE+1]]:{{[0-9]+}}: error: {{.*}}out of range
-	jmpr far
+	jpnz far
 	.fill 200, 1, 0
 far:
 .endif
