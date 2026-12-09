@@ -100,6 +100,8 @@ def LD8A : R88Pseudo<(outs Imag8:$d), (ins anyop:$addr)>;
 def LD16A : R88Pseudo<(outs Imag16:$d), (ins anyop:$addr)>;
 def LD8F : R88Pseudo<(outs Imag8:$d), (ins anyop:$fi, anyop:$off)>;
 def LD16F : R88Pseudo<(outs Imag16:$d), (ins anyop:$fi, anyop:$off)>;
+def LD8FS : R88Pseudo<(outs Imag8:$d), (ins anyop:$base, anyop:$off)>;
+def LD16FS : R88Pseudo<(outs Imag16:$d), (ins anyop:$base, anyop:$off)>;
 }
 let mayStore = 1 in {
 def ST8 : R88Pseudo<(outs), (ins Imag8:$v, Imag16:$p, anyop:$off)>;
@@ -108,9 +110,12 @@ def ST8A : R88Pseudo<(outs), (ins Imag8:$v, anyop:$addr)>;
 def ST16A : R88Pseudo<(outs), (ins Imag16:$v, anyop:$addr)>;
 def ST8F : R88Pseudo<(outs), (ins Imag8:$v, anyop:$fi, anyop:$off)>;
 def ST16F : R88Pseudo<(outs), (ins Imag16:$v, anyop:$fi, anyop:$off)>;
+def ST8FS : R88Pseudo<(outs), (ins Imag8:$v, anyop:$base, anyop:$off)>;
+def ST16FS : R88Pseudo<(outs), (ins Imag16:$v, anyop:$base, anyop:$off)>;
 }
 // The address of a stack object
 def FRAMEADDR : R88Pseudo<(outs Imag16:$d), (ins anyop:$fi, anyop:$off)>;
+def FRAMEADDRS : R88Pseudo<(outs Imag16:$d), (ins anyop:$base, anyop:$off)>;
 
 // SP += n, in prologues and epilogues
 def ADJSP : R88Pseudo<(outs), (ins anyop:$n)>;

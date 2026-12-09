@@ -8,6 +8,7 @@
 
 #include "R88FrameLowering.h"
 #include "R88InstrInfo.h"
+#include "R88StaticFrame.h"
 #include "R88Subtarget.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -20,7 +21,9 @@ R88FrameLowering::R88FrameLowering(const R88Subtarget &STI)
 
 void R88FrameLowering::emitPrologue(MachineFunction &MF,
                                     MachineBasicBlock &MBB) const {
-  uint64_t Size = MF.getFrameInfo().getStackSize();
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  bool Static = R88StaticFrames && !MFI.hasVarSizedObjects();
+  uint64_t Size = Static ? MFI.getMaxCallFrameSize() : MFI.getStackSize();
   if (!Size)
     return;
   BuildMI(MBB, MBB.begin(), DebugLoc(), STI.getInstrInfo()->get(R88::ADJSP))
@@ -30,7 +33,9 @@ void R88FrameLowering::emitPrologue(MachineFunction &MF,
 
 void R88FrameLowering::emitEpilogue(MachineFunction &MF,
                                     MachineBasicBlock &MBB) const {
-  uint64_t Size = MF.getFrameInfo().getStackSize();
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  bool Static = R88StaticFrames && !MFI.hasVarSizedObjects();
+  uint64_t Size = Static ? MFI.getMaxCallFrameSize() : MFI.getStackSize();
   if (!Size)
     return;
   MachineBasicBlock::iterator I = MBB.getFirstTerminator();

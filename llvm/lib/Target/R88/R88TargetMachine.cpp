@@ -15,6 +15,7 @@
 #include "R88TargetMachine.h"
 #include "R88.h"
 #include "R88MachineFunctionInfo.h"
+#include "R88StaticFrame.h"
 #include "TargetInfo/R88TargetInfo.h"
 #include "llvm/CodeGen/GlobalISel/IRTranslator.h"
 #include "llvm/CodeGen/GlobalISel/InstructionSelect.h"
@@ -27,8 +28,14 @@
 #include "llvm/InitializePasses.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
+
+cl::opt<bool> llvm::R88StaticFrames(
+    "r88-static-frames", cl::Hidden,
+    cl::desc("Use linker-placed static frames for non-recursive functions"),
+    cl::init(false));
 
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeR88Target() {
   RegisterTargetMachine<R88TargetMachine> X(getTheR88Target());

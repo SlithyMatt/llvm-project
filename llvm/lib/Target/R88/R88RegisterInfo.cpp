@@ -9,11 +9,14 @@
 #include "R88RegisterInfo.h"
 #include "R88FrameLowering.h"
 #include "R88.h"
+#include "R88MachineFunctionInfo.h"
+#include "R88StaticFrame.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "R88Subtarget.h"
 
 using namespace llvm;
 
@@ -56,10 +59,47 @@ bool R88RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   MachineInstr &MI = *II;
   const MachineFrameInfo &MFI = MI.getMF()->getFrameInfo();
   int FI = MI.getOperand(FIOperandNum).getIndex();
-  int64_t Off = MFI.getObjectOffset(FI) + MFI.getStackSize() + SPAdj;
+  bool Static = R88StaticFrames && !MFI.hasVarSizedObjects();
+  bool Fixed = MFI.isFixedObjectIndex(FI);
+  int64_t Off = MFI.getObjectOffset(FI) +
+                (Static && Fixed ? MFI.getMaxCallFrameSize()
+                                 : MFI.getStackSize()) +
+                SPAdj;
   MachineOperand &Extra = MI.getOperand(FIOperandNum + 1);
-  MI.getOperand(FIOperandNum).ChangeToImmediate(Off + Extra.getImm());
-  Extra.setImm(0);
+  if (Static && !Fixed) {
+    unsigned StaticOpcode = 0;
+    switch (MI.getOpcode()) {
+    case R88::LD8F:
+      StaticOpcode = R88::LD8FS;
+      break;
+    case R88::LD16F:
+      StaticOpcode = R88::LD16FS;
+      break;
+    case R88::ST8F:
+      StaticOpcode = R88::ST8FS;
+      break;
+    case R88::ST16F:
+      StaticOpcode = R88::ST16FS;
+      break;
+    case R88::FRAMEADDR:
+      StaticOpcode = R88::FRAMEADDRS;
+      break;
+    default:
+      return false;
+    }
+    MI.setDesc(MI.getMF()->getSubtarget<R88Subtarget>()
+                   .getInstrInfo()
+                   ->get(StaticOpcode));
+    MI.getOperand(FIOperandNum).ChangeToES(
+        MI.getMF()->getInfo<R88MachineFunctionInfo>()
+            ->getFrameSymbolName()
+            .data());
+  } else {
+    MI.getOperand(FIOperandNum).ChangeToImmediate(Off + Extra.getImm());
+    Extra.setImm(0);
+    return false;
+  }
+  Extra.setImm(Off + Extra.getImm());
   return false;
 }
 

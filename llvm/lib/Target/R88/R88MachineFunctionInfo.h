@@ -10,6 +10,7 @@
 #define LLVM_LIB_TARGET_R88_R88MACHINEFUNCTIONINFO_H
 
 #include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/ADT/StringExtras.h"
 
 namespace llvm {
 
@@ -18,9 +19,11 @@ class R88MachineFunctionInfo : public MachineFunctionInfo {
   int VarArgsFrameIndex = 0;
   // The sret argument, which the function returns in BC (docs/ABI.md 3.3)
   Register SRetReg;
+  std::string FrameSymbolName;
 
 public:
-  R88MachineFunctionInfo(const Function &F, const TargetSubtargetInfo *STI) {}
+  R88MachineFunctionInfo(const Function &F, const TargetSubtargetInfo *STI)
+      : FrameSymbolName(".Lr88_frame_" + utohexstr(F.getGUIDOrFallback())) {}
 
   MachineFunctionInfo *
   clone(BumpPtrAllocator &Allocator, MachineFunction &DestMF,
@@ -33,6 +36,7 @@ public:
   void setVarArgsFrameIndex(int FI) { VarArgsFrameIndex = FI; }
   Register getSRetReg() const { return SRetReg; }
   void setSRetReg(Register R) { SRetReg = R; }
+  StringRef getFrameSymbolName() const { return FrameSymbolName; }
 };
 
 } // namespace llvm

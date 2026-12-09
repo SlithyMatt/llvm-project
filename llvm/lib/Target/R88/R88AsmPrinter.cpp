@@ -24,8 +24,12 @@
 #include "MCTargetDesc/R88MCTargetDesc.h"
 #include "R88.h"
 #include "R88InstrInfo.h"
+#include "R88MachineFunctionInfo.h"
+#include "R88StaticFrame.h"
 #include "R88Subtarget.h"
 #include "TargetInfo/R88TargetInfo.h"
+#include "llvm/BinaryFormat/ELF.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/AsmPrinter.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
@@ -34,6 +38,7 @@
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstBuilder.h"
+#include "llvm/MC/MCSectionELF.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/CommandLine.h"
@@ -68,6 +73,14 @@ class R88AsmPrinter : public AsmPrinter {
   const R88RegisterInfo *TRI = nullptr;
   const MachineInstr *Cur = nullptr;
   unsigned Pushed = 0; // Bytes the current expansion has pushed
+  MCSymbol *CurrentFrameBase = nullptr;
+  struct FrameRecord {
+    const Function *Function;
+    MCSymbol *Base;
+    uint32_t Size;
+    uint32_t Flags;
+  };
+  SmallVector<FrameRecord, 16> FrameRecords;
 
 public:
   static char ID;
@@ -77,8 +90,29 @@ public:
   StringRef getPassName() const override { return "Rocket88 Assembly Printer"; }
   bool runOnMachineFunction(MachineFunction &MF) override {
     TRI = MF.getSubtarget<R88Subtarget>().getRegisterInfo();
-    return AsmPrinter::runOnMachineFunction(MF);
+    const MachineFrameInfo &MFI = MF.getFrameInfo();
+    bool Static = R88StaticFrames && !MFI.hasVarSizedObjects();
+    uint32_t FrameSize = Static ? MFI.getStackSize() : 0;
+    uint32_t Flags = Static ? 1 : 0;
+    if (R88StaticFrames) {
+      if (Static)
+        CurrentFrameBase = OutContext.getOrCreateSymbol(
+            getR88FrameSymbolName(MF.getFunction()));
+      for (const MachineBasicBlock &MBB : MF)
+        for (const MachineInstr &MI : MBB)
+          if (MI.getOpcode() == R88::ICALL)
+            Flags |= 2;
+      if (MF.getFunction().hasFnAttribute("interrupt"))
+        Flags |= 4;
+    }
+    bool Changed = AsmPrinter::runOnMachineFunction(MF);
+    if (R88StaticFrames)
+      FrameRecords.push_back(
+          {&MF.getFunction(), CurrentFrameBase, FrameSize, Flags});
+    CurrentFrameBase = nullptr;
+    return Changed;
   }
+  void emitEndOfAsmFile(Module &M) override;
   void emitInstruction(const MachineInstr *MI) override;
   bool PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
                        const char *ExtraCode, raw_ostream &O) override;
@@ -783,11 +817,30 @@ static cl::opt<bool>
 // offset plus what they push, at most 255.
 void R88AsmPrinter::frameAccess(const MachineInstr &MI) {
   unsigned Opc = MI.getOpcode();
-  bool Load = Opc == R88::LD8F || Opc == R88::LD16F;
-  bool Wide = Opc == R88::LD16F || Opc == R88::ST16F;
+  bool Static = Opc == R88::LD8FS || Opc == R88::LD16FS ||
+                Opc == R88::ST8FS || Opc == R88::ST16FS;
+  bool Load = Opc == R88::LD8F || Opc == R88::LD16F || Opc == R88::LD8FS ||
+              Opc == R88::LD16FS;
+  bool Wide = Opc == R88::LD16F || Opc == R88::ST16F ||
+              Opc == R88::LD16FS || Opc == R88::ST16FS;
   // The value, then the slot and the offset in it
   const MachineOperand &V = MI.getOperand(0);
-  int64_t Slot = MI.getOperand(1).getImm() + MI.getOperand(2).getImm();
+  int64_t Slot = MI.getOperand(2).getImm();
+  if (Static) {
+    Scratch Sc(*this, true, false);
+    const MCExpr *Addr = plus(symbolOf(MI.getOperand(1)), Slot);
+    for (unsigned I = 0, N = Wide ? 2 : 1; I != N; ++I) {
+      if (Load) {
+        emit(R88::LDA_M, plus(Addr, I));
+        storeA(byteOf(V, I));
+      } else {
+        loadA(byteOf(V, I));
+        emit(R88::STA_M, plus(Addr, I));
+      }
+    }
+    return;
+  }
+  Slot += MI.getOperand(1).getImm();
   Scratch Sc(*this, true, true);
   int64_t Off = Slot + Pushed;
   // Inline: LBCS, the add, and per byte the access and a load or store
@@ -832,6 +885,37 @@ void R88AsmPrinter::frameAccess(const MachineInstr &MI) {
       loadA(byteOf(V, I));
       emit(R88::STA_IBC);
     }
+  }
+}
+
+void R88AsmPrinter::emitEndOfAsmFile(Module &M) {
+  AsmPrinter::emitEndOfAsmFile(M);
+  if (FrameRecords.empty())
+    return;
+
+  for (const FrameRecord &Record : FrameRecords) {
+    if (!Record.Size)
+      continue;
+    MCSection *Section = OutContext.getELFSection(
+        getR88FrameSectionName(*Record.Function), ELF::SHT_NOBITS,
+        ELF::SHF_ALLOC | ELF::SHF_WRITE);
+    OutStreamer->switchSection(Section);
+    OutStreamer->emitLabel(Record.Base);
+    OutStreamer->emitZeros(Record.Size);
+  }
+
+  MCSection *CallGraph = OutContext.getELFSection(
+      ".r88.callgraph", ELF::SHT_PROGBITS, 0);
+  OutStreamer->switchSection(CallGraph);
+  for (const FrameRecord &Record : FrameRecords) {
+    OutStreamer->emitValue(
+        MCSymbolRefExpr::create(getSymbol(Record.Function), OutContext), 4);
+    if (Record.Size)
+      OutStreamer->emitValue(ref(Record.Base), 4);
+    else
+      OutStreamer->emitIntValue(0, 4);
+    OutStreamer->emitIntValue(Record.Size, 4);
+    OutStreamer->emitIntValue(Record.Flags, 4);
   }
 }
 
@@ -1130,10 +1214,23 @@ void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
   case R88::LD16F:
   case R88::ST8F:
   case R88::ST16F:
+  case R88::LD8FS:
+  case R88::LD16FS:
+  case R88::ST8FS:
+  case R88::ST16FS:
     return frameAccess(*MI);
   case R88::FRAMEADDR: {
     Scratch Sc(*this, true, true);
     pointBCAtStack(Op(1).getImm() + Op(2).getImm());
+    emit(R88::STC_M, byteOf(Op(0), 0).E);
+    emit(R88::STB_M, byteOf(Op(0), 1).E);
+    return;
+  }
+  case R88::FRAMEADDRS: {
+    Scratch Sc(*this, true, true);
+    const MCExpr *Addr = plus(symbolOf(Op(1)), Op(2).getImm());
+    emit(R88::LDB_I, MCSpecifierExpr::create(Addr, R88::S_HI, OutContext));
+    emit(R88::LDC_I, MCSpecifierExpr::create(Addr, R88::S_LO, OutContext));
     emit(R88::STC_M, byteOf(Op(0), 0).E);
     emit(R88::STB_M, byteOf(Op(0), 1).E);
     return;
