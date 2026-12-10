@@ -13,11 +13,22 @@
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/TargetOpcodes.h"
+#include "llvm/MC/MCDwarf.h"
 
 using namespace llvm;
 
 R88FrameLowering::R88FrameLowering(const R88Subtarget &STI)
     : TargetFrameLowering(StackGrowsDown, Align(1), 0, Align(1)), STI(STI) {}
+
+static void emitDefCfaOffset(MachineFunction &MF, MachineBasicBlock &MBB,
+                             MachineBasicBlock::iterator I,
+                             const TargetInstrInfo &TII, int Offset) {
+  unsigned CFIIndex =
+      MF.addFrameInst(MCCFIInstruction::cfiDefCfaOffset(nullptr, Offset));
+  BuildMI(MBB, I, DebugLoc(), TII.get(TargetOpcode::CFI_INSTRUCTION))
+      .addCFIIndex(CFIIndex);
+}
 
 void R88FrameLowering::emitPrologue(MachineFunction &MF,
                                     MachineBasicBlock &MBB) const {
@@ -26,9 +37,12 @@ void R88FrameLowering::emitPrologue(MachineFunction &MF,
   uint64_t Size = Static ? MFI.getMaxCallFrameSize() : MFI.getStackSize();
   if (!Size)
     return;
-  BuildMI(MBB, MBB.begin(), DebugLoc(), STI.getInstrInfo()->get(R88::ADJSP))
+  const R88InstrInfo &TII = *STI.getInstrInfo();
+  MachineBasicBlock::iterator I = MBB.begin();
+  BuildMI(MBB, I, DebugLoc(), TII.get(R88::ADJSP))
       .addImm(-int64_t(Size))
       .setMIFlag(MachineInstr::FrameSetup);
+  emitDefCfaOffset(MF, MBB, I, TII, Size + 2);
 }
 
 void R88FrameLowering::emitEpilogue(MachineFunction &MF,
@@ -38,10 +52,12 @@ void R88FrameLowering::emitEpilogue(MachineFunction &MF,
   uint64_t Size = Static ? MFI.getMaxCallFrameSize() : MFI.getStackSize();
   if (!Size)
     return;
+  const R88InstrInfo &TII = *STI.getInstrInfo();
   MachineBasicBlock::iterator I = MBB.getFirstTerminator();
-  BuildMI(MBB, I, DebugLoc(), STI.getInstrInfo()->get(R88::ADJSP))
+  BuildMI(MBB, I, DebugLoc(), TII.get(R88::ADJSP))
       .addImm(Size)
       .setMIFlag(MachineInstr::FrameDestroy);
+  emitDefCfaOffset(MF, MBB, I, TII, 2);
 }
 
 MachineBasicBlock::iterator R88FrameLowering::eliminateCallFramePseudoInstr(

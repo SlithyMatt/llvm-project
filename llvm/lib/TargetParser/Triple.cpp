@@ -2555,6 +2555,7 @@ ExceptionHandling Triple::getDefaultExceptionHandling() const {
   case Triple::lanai:
   case Triple::m68k:
   case Triple::msp430:
+  case Triple::r88:
   case Triple::systemz:
   case Triple::xcore:
   case Triple::xtensa:

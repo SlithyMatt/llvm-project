@@ -32,7 +32,7 @@ R88MCAsmInfo::R88MCAsmInfo(const Triple &TT, const MCTargetOptions &Options)
   AlignmentIsInBytes = true;
   UsesELFSectionDirectiveForBSS = true;
   SupportsDebugInformation = true;
-  ExceptionsType = ExceptionHandling::None;
+  ExceptionsType = ExceptionHandling::DwarfCFI;
 }
 
 static const char *specifierName(uint16_t S) {
