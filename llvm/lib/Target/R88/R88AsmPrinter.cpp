@@ -31,6 +31,7 @@
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/AsmPrinter.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/IR/InstrTypes.h"
@@ -75,7 +76,7 @@ class R88AsmPrinter : public AsmPrinter {
   unsigned Pushed = 0; // Bytes the current expansion has pushed
   MCSymbol *CurrentFrameBase = nullptr;
   struct FrameRecord {
-    const Function *Function;
+    const Function *Fn;
     MCSymbol *Base;
     uint32_t Size;
     uint32_t Flags;
@@ -902,7 +903,7 @@ void R88AsmPrinter::emitEndOfAsmFile(Module &M) {
     if (!Record.Size)
       continue;
     MCSection *Section = OutContext.getELFSection(
-        getR88FrameSectionName(*Record.Function), ELF::SHT_NOBITS,
+        getR88FrameSectionName(*Record.Fn), ELF::SHT_NOBITS,
         ELF::SHF_ALLOC | ELF::SHF_WRITE);
     OutStreamer->switchSection(Section);
     OutStreamer->emitLabel(Record.Base);
@@ -914,7 +915,7 @@ void R88AsmPrinter::emitEndOfAsmFile(Module &M) {
   OutStreamer->switchSection(CallGraph);
   for (const FrameRecord &Record : FrameRecords) {
     OutStreamer->emitValue(
-        MCSymbolRefExpr::create(getSymbol(Record.Function), OutContext), 4);
+        MCSymbolRefExpr::create(getSymbol(Record.Fn), OutContext), 4);
     if (Record.Size)
       OutStreamer->emitValue(ref(Record.Base), 4);
     else

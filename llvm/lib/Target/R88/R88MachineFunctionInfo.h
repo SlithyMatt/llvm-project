@@ -11,6 +11,7 @@
 
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/IR/Function.h"
 
 namespace llvm {
 
