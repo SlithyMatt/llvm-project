@@ -29,6 +29,16 @@ protected:
 public:
   explicit R88FrameLowering(const R88Subtarget &STI);
 
+  // How far the prologue moves SP
+  static uint64_t getStackFrameSize(const MachineFunction &MF);
+
+  // Where a register the prologue saves is from the CFA
+  static int64_t getSavedOffset(const MachineFunction &MF,
+                                const CalleeSavedInfo &CS);
+  // Whether the call-frame information says where those are: a static frame
+  // isn't anywhere from the CFA
+  static bool describesSaved(const MachineFunction &MF);
+
   void emitPrologue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
   void emitEpilogue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
   bool hasReservedCallFrame(const MachineFunction &MF) const override {

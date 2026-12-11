@@ -30,11 +30,25 @@ static void emitDefCfaOffset(MachineFunction &MF, MachineBasicBlock &MBB,
       .addCFIIndex(CFIIndex);
 }
 
-void R88FrameLowering::emitPrologue(MachineFunction &MF,
-                                    MachineBasicBlock &MBB) const {
+uint64_t R88FrameLowering::getStackFrameSize(const MachineFunction &MF) {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   bool Static = R88StaticFrames && !MFI.hasVarSizedObjects();
-  uint64_t Size = Static ? MFI.getMaxCallFrameSize() : MFI.getStackSize();
+  return Static ? MFI.getMaxCallFrameSize() : MFI.getStackSize();
+}
+
+int64_t R88FrameLowering::getSavedOffset(const MachineFunction &MF,
+                                         const CalleeSavedInfo &CS) {
+  return MF.getFrameInfo().getObjectOffset(CS.getFrameIdx()) - 2;
+}
+
+bool R88FrameLowering::describesSaved(const MachineFunction &MF) {
+  return MF.needsFrameMoves() &&
+         (!R88StaticFrames || MF.getFrameInfo().hasVarSizedObjects());
+}
+
+void R88FrameLowering::emitPrologue(MachineFunction &MF,
+                                    MachineBasicBlock &MBB) const {
+  uint64_t Size = getStackFrameSize(MF);
   if (!Size)
     return;
   const R88InstrInfo &TII = *STI.getInstrInfo();
@@ -43,17 +57,42 @@ void R88FrameLowering::emitPrologue(MachineFunction &MF,
       .addImm(-int64_t(Size))
       .setMIFlag(MachineInstr::FrameSetup);
   emitDefCfaOffset(MF, MBB, I, TII, Size + 2);
+
+  // Where the callee-saved registers are, after the instructions that save
+  // them, which come first
+  if (!describesSaved(MF))
+    return;
+  const R88RegisterInfo &TRI = *STI.getRegisterInfo();
+  for (const CalleeSavedInfo &CS : MF.getFrameInfo().getCalleeSavedInfo()) {
+    if (I == MBB.end() || I->getOpcode() != R88::ST16F ||
+        I->getOperand(0).getReg() != CS.getReg())
+      break;
+    ++I;
+    unsigned CFIIndex = MF.addFrameInst(MCCFIInstruction::createOffset(
+        nullptr, TRI.getDwarfRegNum(CS.getReg(), true),
+        getSavedOffset(MF, CS)));
+    BuildMI(MBB, I, DebugLoc(), TII.get(TargetOpcode::CFI_INSTRUCTION))
+        .addCFIIndex(CFIIndex);
+  }
 }
 
 void R88FrameLowering::emitEpilogue(MachineFunction &MF,
                                     MachineBasicBlock &MBB) const {
-  const MachineFrameInfo &MFI = MF.getFrameInfo();
-  bool Static = R88StaticFrames && !MFI.hasVarSizedObjects();
-  uint64_t Size = Static ? MFI.getMaxCallFrameSize() : MFI.getStackSize();
+  uint64_t Size = getStackFrameSize(MF);
   if (!Size)
     return;
   const R88InstrInfo &TII = *STI.getInstrInfo();
   MachineBasicBlock::iterator I = MBB.getFirstTerminator();
+  // The callee-saved registers are back
+  if (describesSaved(MF)) {
+    const R88RegisterInfo &TRI = *STI.getRegisterInfo();
+    for (const CalleeSavedInfo &CS : MF.getFrameInfo().getCalleeSavedInfo()) {
+      unsigned CFIIndex = MF.addFrameInst(MCCFIInstruction::createRestore(
+          nullptr, TRI.getDwarfRegNum(CS.getReg(), true)));
+      BuildMI(MBB, I, DebugLoc(), TII.get(TargetOpcode::CFI_INSTRUCTION))
+          .addCFIIndex(CFIIndex);
+    }
+  }
   BuildMI(MBB, I, DebugLoc(), TII.get(R88::ADJSP))
       .addImm(Size)
       .setMIFlag(MachineInstr::FrameDestroy);

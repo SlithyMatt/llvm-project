@@ -23,6 +23,7 @@
 #include "MCTargetDesc/R88MCAsmInfo.h"
 #include "MCTargetDesc/R88MCTargetDesc.h"
 #include "R88.h"
+#include "R88FrameLowering.h"
 #include "R88InstrInfo.h"
 #include "R88MachineFunctionInfo.h"
 #include "R88StaticFrame.h"
@@ -120,7 +121,7 @@ public:
 
 private:
   // Emitting real instructions
-  void emit(unsigned Opc) { EmitToStreamer(*OutStreamer, MCInstBuilder(Opc)); }
+  void emit(unsigned Opc);
   void emit(unsigned Opc, const MCExpr *E) {
     EmitToStreamer(*OutStreamer, MCInstBuilder(Opc).addExpr(E));
   }
@@ -363,8 +364,25 @@ bool R88AsmPrinter::isLive(MCRegister R) const {
   return false;
 }
 
-// Tell the call-frame information that SP moved down by Bytes, so that a
-// debugger finds this function's frame from a helper called meanwhile
+// An instruction with no operands. Pushes and pulls, which are all of one
+// byte, move SP in the middle of pseudo-instructions
+void R88AsmPrinter::emit(unsigned Opc) {
+  EmitToStreamer(*OutStreamer, MCInstBuilder(Opc));
+  switch (Opc) {
+  case R88::PHA:
+  case R88::PHB:
+  case R88::PHC:
+  case R88::PHP:
+    return adjustCFA(1);
+  case R88::PLA:
+  case R88::PLB:
+  case R88::PLC:
+    return adjustCFA(-1);
+  }
+}
+
+// Tell the call-frame information that the instruction just emitted moved SP
+// down by Bytes, so that the CFA is that much further from it
 void R88AsmPrinter::adjustCFA(int Bytes) {
   if (Bytes && getFunctionCFISectionType(*MF) != CFISection::None)
     OutStreamer->emitCFIAdjustCfaOffset(Bytes);
@@ -380,7 +398,6 @@ void R88AsmPrinter::save(bool A, bool BC) {
     emit(R88::PHA);
     Pushed += 1;
   }
-  adjustCFA(A + 2 * BC);
 }
 
 void R88AsmPrinter::restore(bool A, bool BC) {
@@ -393,7 +410,6 @@ void R88AsmPrinter::restore(bool A, bool BC) {
     emit(R88::PLB);
     Pushed -= 2;
   }
-  adjustCFA(-(A + 2 * BC));
 }
 
 // BC += Off (A is scratch for large offsets)
@@ -974,6 +990,7 @@ void R88AsmPrinter::adjustSP(int64_t N) {
   emit(R88::LBCS);
   addToBC(N);
   emit(R88::LDS_BC);
+  adjustCFA(-N);
   if (TB) {
     emit(R88::LDB_M, TB->E);
     emit(R88::LDC_M, TC->E);
@@ -1309,6 +1326,10 @@ void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
       emit(R88::LDA_I, MCSpecifierExpr::create(ref(Ret), R88::S_HI, OutContext));
       emit(R88::STA_IBC);
     }
+    // The call-frame information at the RTS is also what a debugger looks up
+    // for the return address after it, when SP is 4 higher: that matters
+    // more than the RTS itself
+    adjustCFA(-4);
     emit(R88::RTS);
     place(Ret);
     // The two RTSs took 4 bytes off the stack: put SP back
@@ -1318,6 +1339,17 @@ void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
   }
   case R88::RET:
     emit(R88::RTS);
+    // Blocks placed after this one have the frame that this one has freed
+    if (MI->getParent() != &MF->back() &&
+        getFunctionCFISectionType(*MF) != CFISection::None) {
+      OutStreamer->emitCFIDefCfaOffset(
+          R88FrameLowering::getStackFrameSize(*MF) + 2);
+      if (R88FrameLowering::describesSaved(*MF))
+        for (const CalleeSavedInfo &CS :
+             MF->getFrameInfo().getCalleeSavedInfo())
+          OutStreamer->emitCFIOffset(TRI->getDwarfRegNum(CS.getReg(), true),
+                                     R88FrameLowering::getSavedOffset(*MF, CS));
+    }
     return;
 
   default:
