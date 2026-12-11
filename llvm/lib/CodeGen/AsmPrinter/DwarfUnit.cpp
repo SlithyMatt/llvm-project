@@ -887,11 +887,15 @@ void DwarfUnit::constructTypeDIE(DIE &Buffer, const DIDerivedType *DTy) {
               AlignInBytes);
   }
 
-  // Add size if non-zero (derived types might be zero-sized.)
-  if (Size && Tag != dwarf::DW_TAG_pointer_type
-           && Tag != dwarf::DW_TAG_ptr_to_member_type
-           && Tag != dwarf::DW_TAG_reference_type
-           && Tag != dwarf::DW_TAG_rvalue_reference_type)
+  // Add size if non-zero (derived types might be zero-sized.) A pointer's
+  // or reference's is the unit's address size unless it says otherwise, as
+  // for targets whose DWARF addresses are wider than their pointers.
+  bool PointerLike = Tag == dwarf::DW_TAG_pointer_type ||
+                     Tag == dwarf::DW_TAG_ptr_to_member_type ||
+                     Tag == dwarf::DW_TAG_reference_type ||
+                     Tag == dwarf::DW_TAG_rvalue_reference_type;
+  if (Size && (!PointerLike || (Tag != dwarf::DW_TAG_ptr_to_member_type &&
+                                Size != Asm->MAI.getCodePointerSize())))
     addUInt(Buffer, dwarf::DW_AT_byte_size, std::nullopt, Size);
 
   if (Tag == dwarf::DW_TAG_ptr_to_member_type)
