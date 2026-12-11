@@ -528,6 +528,33 @@ bool R88LegalizerInfo::legalizeIntrinsic(LegalizerHelper &Helper,
     MI.eraseFromParent();
     return true;
   }
+  case Intrinsic::frameaddress:
+  case Intrinsic::returnaddress: {
+    // Depth 0 is this function's own: the frame address is the CFA, the
+    // value SP had before the JSR, and the return address is the word the
+    // JSR pushed just below it. Frames keep no chain to deeper callers, so
+    // those are null, which ends a walk up the stack.
+    const LLT p0 = LLT::pointer(0, 16);
+    MachineFunction &MF = B.getMF();
+    MachineFrameInfo &MFI = MF.getFrameInfo();
+    Register Dst = MI.getOperand(0).getReg();
+    bool Frame = cast<GIntrinsic>(MI).getIntrinsicID() == Intrinsic::frameaddress;
+    if (MI.getOperand(2).getImm() != 0) {
+      B.buildConstant(Dst, 0);
+    } else if (Frame) {
+      MFI.setFrameAddressIsTaken(true);
+      B.buildFrameIndex(Dst, MFI.CreateFixedObject(1, 2, /*IsImmutable=*/true));
+    } else {
+      MFI.setReturnAddressIsTaken(true);
+      int FI = MFI.CreateFixedObject(2, 0, /*IsImmutable=*/true);
+      auto *MMO = MF.getMachineMemOperand(
+          MachinePointerInfo::getFixedStack(MF, FI), MachineMemOperand::MOLoad,
+          p0, Align(1));
+      B.buildLoad(Dst, B.buildFrameIndex(p0, FI), *MMO);
+    }
+    MI.eraseFromParent();
+    return true;
+  }
   default:
     return LegalizerInfo::legalizeIntrinsic(Helper, MI);
   }
