@@ -27,6 +27,7 @@
 #include "llvm/CodeGen/GlobalISel/MachineIRBuilder.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstrTypes.h"
 
@@ -189,6 +190,21 @@ bool R88CallLowering::lowerReturn(MachineIRBuilder &B, const Value *Val,
   return true;
 }
 
+// A function with stack arguments stays in the main code bank, as if it were
+// __attribute__((fixed)): a bank stub between its caller and it would move
+// them (ABI.md 3.1). The front end has named the sections of fixed and
+// banked functions; any other gets .text.fixed.<name>.
+static void keepInMainBank(const Function &CF) {
+  Function &F = const_cast<Function &>(CF);
+  if (F.getSection().starts_with(".text.bank")) {
+    F.getContext().diagnose(DiagnosticInfoUnsupported(
+        F, "a function with arguments on the stack cannot be in a code bank"));
+    return;
+  }
+  if (!F.hasSection())
+    F.setSection((".text.fixed." + F.getName()).str());
+}
+
 bool R88CallLowering::lowerFormalArguments(MachineIRBuilder &B,
                                            const Function &F,
                                            ArrayRef<ArrayRef<Register>> VRegs,
@@ -256,6 +272,8 @@ bool R88CallLowering::lowerFormalArguments(MachineIRBuilder &B,
   if (F.isVarArg())
     FuncInfo->setVarArgsFrameIndex(
         MFI.CreateFixedObject(1, 2 + As.StackSize, /*IsImmutable=*/true));
+  if (F.isVarArg() || As.StackSize)
+    keepInMainBank(F);
   return true;
 }
 
