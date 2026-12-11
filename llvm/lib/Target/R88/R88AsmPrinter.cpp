@@ -75,6 +75,7 @@ class R88AsmPrinter : public AsmPrinter {
   const R88RegisterInfo *TRI = nullptr;
   const MachineInstr *Cur = nullptr;
   unsigned Pushed = 0; // Bytes the current expansion has pushed
+  bool CfaOnFP = false; // The CFA is from the frame pointer, not SP
   MCSymbol *CurrentFrameBase = nullptr;
   struct FrameRecord {
     const Function *Fn;
@@ -112,6 +113,7 @@ public:
       FrameRecords.push_back(
           {&MF.getFunction(), CurrentFrameBase, FrameSize, Flags});
     CurrentFrameBase = nullptr;
+    CfaOnFP = false;
     return Changed;
   }
   void emitEndOfAsmFile(Module &M) override;
@@ -163,6 +165,10 @@ private:
   // Pieces of expansions
   void pointBC(const MachineOperand &P, int64_t Off);
   void pointBCAtStack(int64_t Off);
+  void pointBCAtFP(int64_t Off);
+  void keepAroundSP(ArrayRef<const MachineOperand *> Used,
+                    function_ref<void()> Body);
+  void emitDynamic(const MachineInstr &MI);
   void addToBC(int64_t Off);
   void copy(const MachineOperand &D, const MachineOperand &S);
   bool moveByteDirect(const Byte &D, const Byte &S);
@@ -384,6 +390,8 @@ void R88AsmPrinter::emit(unsigned Opc) {
 // Tell the call-frame information that the instruction just emitted moved SP
 // down by Bytes, so that the CFA is that much further from it
 void R88AsmPrinter::adjustCFA(int Bytes) {
+  if (CfaOnFP)
+    return;
   if (Bytes && getFunctionCFISectionType(*MF) != CFISection::None)
     OutStreamer->emitCFIAdjustCfaOffset(Bytes);
 }
@@ -442,6 +450,13 @@ void R88AsmPrinter::pointBC(const MachineOperand &P, int64_t Off) {
 }
 
 // BC = SP + Off, Off counted from SP as it is between instructions
+// BC = the frame pointer, __r15, + Off
+void R88AsmPrinter::pointBCAtFP(int64_t Off) {
+  emit(R88::LDB_M, regByte(R88::R15, 1).E);
+  emit(R88::LDC_M, regByte(R88::R15, 0).E);
+  addToBC(Off);
+}
+
 void R88AsmPrinter::pointBCAtStack(int64_t Off) {
   emit(R88::LBCS);
   addToBC(Off + Pushed);
@@ -872,8 +887,10 @@ void R88AsmPrinter::frameAccess(const MachineInstr &MI) {
     }
     return;
   }
-  Slot += MI.getOperand(1).getImm();
   Scratch Sc(*this, true, true);
+  bool FromFP = MI.getOperand(1).isReg();
+  if (!FromFP)
+    Slot += MI.getOperand(1).getImm();
   int64_t Off = Slot + Pushed;
   // Inline: LBCS, the add, and per byte the access and a load or store
   // (3 bytes), with an INC BC between
@@ -881,7 +898,8 @@ void R88AsmPrinter::frameAccess(const MachineInstr &MI) {
   // A call: the offset (2), JSR (3), and the value moved (3 a byte)
   unsigned Call = 5 + (Wide ? 6 : 3);
   int64_t Extra = Load ? 2 : Wide ? 4 : 3;
-  if (!InlineFrameAccess && Call < Inline && Off >= 0 && Off + Extra <= 255) {
+  if (!FromFP && !InlineFrameAccess && Call < Inline && Off >= 0 &&
+      Off + Extra <= 255) {
     const char *Name = Load ? (Wide ? "__r88_ldf" : "__r88_ldf8")
                             : (Wide ? "__r88_stf" : "__r88_stf8");
     const MCExpr *Fn = ref(OutContext.getOrCreateSymbol(Name));
@@ -906,7 +924,10 @@ void R88AsmPrinter::frameAccess(const MachineInstr &MI) {
     }
     return;
   }
-  pointBCAtStack(Slot);
+  if (FromFP)
+    pointBCAtFP(Slot);
+  else
+    pointBCAtStack(Slot);
   for (unsigned I = 0, N = Wide ? 2 : 1; I != N; ++I) {
     if (I)
       emit(R88::INC_BC);
@@ -997,6 +1018,109 @@ void R88AsmPrinter::adjustSP(int64_t N) {
   }
   if (TA)
     emit(R88::LDA_M, TA->E);
+}
+
+// Run Body, which moves SP, keeping A and BC, if they are live, in free bytes
+// of __r0-__r7 meanwhile: pushing them would move SP too. Used are the
+// operands that Body reads, which mustn't be used for that.
+void R88AsmPrinter::keepAroundSP(ArrayRef<const MachineOperand *> Used,
+                                 function_ref<void()> Body) {
+  bool SaveA = isLive(R88::A), SaveBC = isLive(R88::BC);
+  unsigned Need = SaveA + 2 * SaveBC;
+  SmallVector<Byte, 3> Temps;
+  for (unsigned R = 0; R != 8 && Temps.size() < Need; ++R)
+    for (unsigned Sub : {R88::sub_lo, R88::sub_hi}) {
+      MCRegister Bt = TRI->getSubReg(R88::R0 + R, Sub);
+      bool Taken = isLive(Bt);
+      for (const MachineOperand *MO : Used)
+        Taken |= MO->isReg() && TRI->regsOverlap(MO->getReg(), Bt);
+      if (!Taken && Temps.size() < Need)
+        Temps.push_back(regByte(Bt, 0));
+    }
+  if (Temps.size() < Need)
+    report_fatal_error("R88: no free pseudo-register byte to keep A and BC "
+                       "in while SP moves");
+  unsigned T = 0;
+  const Byte *TA = SaveA ? &Temps[T++] : nullptr;
+  const Byte *TB = SaveBC ? &Temps[T++] : nullptr;
+  const Byte *TC = SaveBC ? &Temps[T++] : nullptr;
+  if (TA)
+    emit(R88::STA_M, TA->E);
+  if (TB) {
+    emit(R88::STB_M, TB->E);
+    emit(R88::STC_M, TC->E);
+  }
+  Body();
+  if (TB) {
+    emit(R88::LDB_M, TB->E);
+    emit(R88::LDC_M, TC->E);
+  }
+  if (TA)
+    emit(R88::LDA_M, TA->E);
+}
+
+// Dynamic stack allocation, and the frame pointer that functions with it
+// keep in __r15 (R88Pseudos.td)
+void R88AsmPrinter::emitDynamic(const MachineInstr &MI) {
+  bool CFI = getFunctionCFISectionType(*MF) != CFISection::None;
+  switch (MI.getOpcode()) {
+  case R88::DYNALLOC: {
+    // SP -= size. The space is above the outgoing arguments' area.
+    const MachineOperand &D = MI.getOperand(0), &Size = MI.getOperand(1);
+    keepAroundSP({&Size}, [&] {
+      emit(R88::LBCS);
+      emit(R88::LDA_C);
+      opA(R88::SUB_I, byteOf(Size, 0));
+      emit(R88::LDC_A);
+      emit(R88::LDA_B);
+      opA(R88::SBC_I, byteOf(Size, 1));
+      emit(R88::LDB_A);
+      emit(R88::LDS_BC);
+      addToBC(MF->getFrameInfo().getMaxCallFrameSize());
+      emit(R88::STC_M, byteOf(D, 0).E);
+      emit(R88::STB_M, byteOf(D, 1).E);
+    });
+    return;
+  }
+  case R88::STACKSAVE: {
+    Scratch Sc(*this, false, true);
+    pointBCAtStack(0);
+    emit(R88::STC_M, byteOf(MI.getOperand(0), 0).E);
+    emit(R88::STB_M, byteOf(MI.getOperand(0), 1).E);
+    return;
+  }
+  case R88::STACKRESTORE: {
+    const MachineOperand &S = MI.getOperand(0);
+    keepAroundSP({&S}, [&] {
+      emit(R88::LDB_M, byteOf(S, 1).E);
+      emit(R88::LDC_M, byteOf(S, 0).E);
+      emit(R88::LDS_BC);
+    });
+    return;
+  }
+  case R88::SETFP: {
+    {
+      Scratch Sc(*this, false, true);
+      pointBCAtStack(0);
+      emit(R88::STC_M, regByte(R88::R15, 0).E);
+      emit(R88::STB_M, regByte(R88::R15, 1).E);
+    }
+    if (CFI)
+      OutStreamer->emitCFIDefCfaRegister(TRI->getDwarfRegNum(R88::R15, true));
+    CfaOnFP = true;
+    return;
+  }
+  case R88::RESTORESP:
+    keepAroundSP({}, [&] {
+      emit(R88::LDB_M, regByte(R88::R15, 1).E);
+      emit(R88::LDC_M, regByte(R88::R15, 0).E);
+      emit(R88::LDS_BC);
+    });
+    if (CFI)
+      OutStreamer->emitCFIDefCfaRegister(TRI->getDwarfRegNum(R88::SP, true));
+    CfaOnFP = false;
+    return;
+  }
 }
 
 // For measuring code size by pseudo-instruction: llc
@@ -1254,7 +1378,10 @@ void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return frameAccess(*MI);
   case R88::FRAMEADDR: {
     Scratch Sc(*this, true, true);
-    pointBCAtStack(Op(1).getImm() + Op(2).getImm());
+    if (Op(1).isReg())
+      pointBCAtFP(Op(2).getImm());
+    else
+      pointBCAtStack(Op(1).getImm() + Op(2).getImm());
     emit(R88::STC_M, byteOf(Op(0), 0).E);
     emit(R88::STB_M, byteOf(Op(0), 1).E);
     return;
@@ -1270,6 +1397,12 @@ void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
   }
   case R88::ADJSP:
     return adjustSP(Op(0).getImm());
+  case R88::DYNALLOC:
+  case R88::STACKSAVE:
+  case R88::STACKRESTORE:
+  case R88::SETFP:
+  case R88::RESTORESP:
+    return emitDynamic(*MI);
 
   case R88::BR:
     if (!MI->getParent()->isLayoutSuccessor(Op(0).getMBB()))
@@ -1349,6 +1482,11 @@ void R88AsmPrinter::emitInstruction(const MachineInstr *MI) {
              MF->getFrameInfo().getCalleeSavedInfo())
           OutStreamer->emitCFIOffset(TRI->getDwarfRegNum(CS.getReg(), true),
                                      R88FrameLowering::getSavedOffset(*MF, CS));
+      if (MF->getSubtarget().getFrameLowering()->hasFP(*MF)) {
+        OutStreamer->emitCFIDefCfaRegister(
+            TRI->getDwarfRegNum(R88::R15, true));
+        CfaOnFP = true;
+      }
     }
     return;
 

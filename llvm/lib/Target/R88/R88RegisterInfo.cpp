@@ -42,6 +42,9 @@ BitVector R88RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   Reserved.set(R88::SP);
   Reserved.set(R88::P);
   Reserved.set(R88::PC);
+  if (getFrameLowering(MF)->hasFP(MF))
+    for (MCRegister R : {R88::R15, R88::R15L, R88::R15H})
+      Reserved.set(R);
   return Reserved;
 }
 
@@ -95,6 +98,18 @@ bool R88RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
             ->getFrameSymbolName()
             .data());
   } else {
+    // With a frame pointer (getFrameRegister), from it, which is SP as it
+    // is after the prologue; but the callee-saved registers' slots are used
+    // before it is set and after SP is back from it, so from SP
+    bool FromFP = getFrameRegister(*MI.getMF()) == R88::R15;
+    for (const CalleeSavedInfo &CS : MFI.getCalleeSavedInfo())
+      if (CS.getFrameIdx() == FI)
+        FromFP = false;
+    if (FromFP) {
+      MI.getOperand(FIOperandNum).ChangeToRegister(R88::R15, false);
+      Extra.setImm(Off + Extra.getImm());
+      return false;
+    }
     MI.getOperand(FIOperandNum).ChangeToImmediate(Off + Extra.getImm());
     Extra.setImm(0);
     return false;
@@ -104,5 +119,5 @@ bool R88RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
 }
 
 Register R88RegisterInfo::getFrameRegister(const MachineFunction &MF) const {
-  return R88::SP;
+  return getFrameLowering(MF)->hasFP(MF) ? R88::R15 : R88::SP;
 }

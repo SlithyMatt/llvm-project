@@ -269,6 +269,18 @@ bool R88InstructionSelector::select(MachineInstr &I) {
   case G_IMPLICIT_DEF:
     I.setDesc(TII.get(IMPLICIT_DEF));
     return constrainAll(I);
+  case G_DYN_STACKALLOC:
+    // SP needs no alignment: nothing on R88 does
+    return finish(build(I, R88::DYNALLOC)
+                      .addDef(I.getOperand(0).getReg())
+                      .addUse(I.getOperand(1).getReg()),
+                  I);
+  case G_STACKSAVE:
+    return finish(build(I, R88::STACKSAVE).addDef(I.getOperand(0).getReg()),
+                  I);
+  case G_STACKRESTORE:
+    return finish(build(I, R88::STACKRESTORE).addUse(I.getOperand(0).getReg()),
+                  I);
   case G_FRAME_INDEX:
     return finish(build(I, R88::FRAMEADDR)
                       .addDef(I.getOperand(0).getReg())

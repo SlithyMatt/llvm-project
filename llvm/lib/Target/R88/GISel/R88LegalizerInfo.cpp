@@ -144,6 +144,9 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
     return Q.Types[0].isVector() || Q.Types[1].isVector();
   });
 
+  getActionDefinitionsBuilder(G_DYN_STACKALLOC).legalFor({{p0, s16}});
+  getActionDefinitionsBuilder({G_STACKSAVE, G_STACKRESTORE}).legalFor({p0});
+
   getActionDefinitionsBuilder({G_LOAD, G_STORE})
       .legalForTypesWithMemDesc({{s8, p0, s8, 1},
                                  {s16, p0, s16, 1},

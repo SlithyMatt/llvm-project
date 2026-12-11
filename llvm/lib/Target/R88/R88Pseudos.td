@@ -145,6 +145,21 @@ def ICALL : R88Pseudo<(outs), (ins Imag16:$callee)>;
 let isReturn = 1, isTerminator = 1, isBarrier = 1 in
 def RET : R88Pseudo<(outs), (ins)>;
 
+// Dynamic stack allocation (alloca, variable-length arrays): SP -= size,
+// and d is the new space, which is above the outgoing arguments' area at
+// SP. Saving and restoring SP; and in a function with these, the frame
+// pointer, __r15, which is set to SP after the prologue's register saves
+// (SETFP) and put back in SP before the epilogue's restores (RESTORESP).
+let Defs = [SP, P], Uses = [SP], hasSideEffects = 1 in {
+def DYNALLOC : R88Pseudo<(outs Imag16:$d), (ins Imag16:$size)>;
+def STACKRESTORE : R88Pseudo<(outs), (ins Imag16:$s)>;
+def RESTORESP : R88Pseudo<(outs), (ins)>;
+}
+let Uses = [SP], hasSideEffects = 1 in {
+def STACKSAVE : R88Pseudo<(outs Imag16:$d), (ins)>;
+def SETFP : R88Pseudo<(outs), (ins)>;
+}
+
 // The call frame is reserved in the stack frame, so these only mark calls
 let Defs = [SP], Uses = [SP] in {
 def ADJCALLSTACKDOWN : R88Pseudo<(outs), (ins anyop:$amt1, anyop:$amt2)>;

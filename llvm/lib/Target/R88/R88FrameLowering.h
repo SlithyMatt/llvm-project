@@ -24,7 +24,8 @@ class R88FrameLowering : public TargetFrameLowering {
   const R88Subtarget &STI;
 
 protected:
-  bool hasFPImpl(const MachineFunction &MF) const override { return false; }
+  // A frame pointer, __r15, for functions whose SP moves: alloca
+  bool hasFPImpl(const MachineFunction &MF) const override;
 
 public:
   explicit R88FrameLowering(const R88Subtarget &STI);
@@ -38,6 +39,9 @@ public:
   // Whether the call-frame information says where those are: a static frame
   // isn't anywhere from the CFA
   static bool describesSaved(const MachineFunction &MF);
+
+  void determineCalleeSaves(MachineFunction &MF, BitVector &SavedRegs,
+                            RegScavenger *RS) const override;
 
   void emitPrologue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
   void emitEpilogue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
