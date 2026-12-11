@@ -44,6 +44,7 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
       .clampScalar(0, s8, s16);
 
   getActionDefinitionsBuilder(G_CONSTANT)
+      .scalarize(0)
       .legalFor({s8, s16, p0})
       .widenScalarToNextPow2(0)
       .clampScalar(0, s8, s16);
@@ -53,6 +54,7 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
   getActionDefinitionsBuilder(G_TRAP).custom();
 
   getActionDefinitionsBuilder({G_ADD, G_SUB, G_AND, G_OR, G_XOR})
+      .scalarize(0)
       .legalFor({s8, s16})
       .widenScalarToNextPow2(0)
       .clampScalar(0, s8, s16);
@@ -63,21 +65,28 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
   getActionDefinitionsBuilder({G_SADDO, G_SADDE, G_SSUBO, G_SSUBE, G_UADDSAT,
                                G_SADDSAT, G_USUBSAT, G_SSUBSAT, G_UMULO,
                                G_SMULO})
+      .scalarize(0)
       .lower();
   // The high half of a product. Not lowered as LLVM would, to a multiply
   // twice as wide: narrowing that makes a high half again, endlessly.
-  getActionDefinitionsBuilder({G_UMULH, G_SMULH}).custom();
+  getActionDefinitionsBuilder({G_UMULH, G_SMULH})
+      .scalarize(0)
+      .custom();
 
   getActionDefinitionsBuilder({G_MUL, G_SDIV, G_UDIV, G_SREM, G_UREM})
+      .scalarize(0)
       .customFor({s16})
       .libcallFor({s32, s64})
       .widenScalarToNextPow2(0)
       .clampScalar(0, s16, s64);
-  getActionDefinitionsBuilder({G_SDIVREM, G_UDIVREM}).lower();
+  getActionDefinitionsBuilder({G_SDIVREM, G_UDIVREM})
+      .scalarize(0)
+      .lower();
 
   // 32- and 64-bit shifts: by whole bytes, inline; otherwise a call
   // (__ashlsi3, ...), which is far smaller than doing it bit by bit
   getActionDefinitionsBuilder({G_SHL, G_LSHR, G_ASHR})
+      .scalarize(0)
       .legalFor({{s8, s8}, {s16, s8}})
       .clampScalar(1, s8, s8)
       .customFor({{s32, s8}, {s64, s8}})
@@ -85,21 +94,25 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
       .clampScalar(0, s8, s64);
   // Leading zeros of 32 and 64 bits: __clzsi2 and __clzdi2
   getActionDefinitionsBuilder(G_CTLZ_ZERO_POISON)
+      .scalarize(0)
       .customFor({{s32, s32}, {s64, s64}})
       .lower();
   getActionDefinitionsBuilder({G_ROTL, G_ROTR, G_FSHL, G_FSHR, G_SEXT_INREG,
                                G_ABS, G_SMIN, G_SMAX, G_UMIN, G_UMAX, G_BSWAP,
                                G_BITREVERSE, G_CTLZ, G_CTTZ, G_CTTZ_ZERO_POISON,
                                G_CTPOP, G_SCMP, G_UCMP})
+      .scalarize(0)
       .lower();
 
   getActionDefinitionsBuilder(G_ICMP)
+      .scalarize(0)
       .legalFor({{s1, s8}, {s1, s16}, {s1, p0}})
       .clampScalar(0, s1, s1)
       .widenScalarToNextPow2(1)
       .clampScalar(1, s8, s16);
 
   getActionDefinitionsBuilder(G_SELECT)
+      .scalarize(0)
       .legalFor({{s8, s1}, {s16, s1}, {p0, s1}})
       .clampScalar(1, s1, s1)
       .widenScalarToNextPow2(0)
@@ -110,10 +123,12 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
   getActionDefinitionsBuilder(G_BRINDIRECT).legalFor({p0});
 
   getActionDefinitionsBuilder({G_ZEXT, G_SEXT, G_ANYEXT})
+      .scalarize(0)
       .legalFor({{s8, s1}, {s16, s1}, {s16, s8}})
       .clampScalar(0, s8, s16)
       .clampScalar(1, s1, s8);
   getActionDefinitionsBuilder(G_TRUNC)
+      .scalarize(0)
       .legalFor({{s1, s8}, {s1, s16}, {s8, s16}})
       .customIf([](const LegalityQuery &Q) {
         return Q.Types[1].getSizeInBits() > 16;
@@ -136,8 +151,11 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
                Q.Types[1].getSizeInBits() % 8 == 0;
       });
   getActionDefinitionsBuilder(G_UNMERGE_VALUES).legalFor({{s8, s16}});
-  // Small vectors (SROA makes them of unions of bytes) become their
-  // elements, by constant indices
+  // Vectors (GCC's generic vectors, and the small ones SROA makes of unions
+  // of bytes) become their elements: the operations above scalarize them,
+  // and these take them apart and put them together, through the stack
+  // when an index isn't a constant
+  getActionDefinitionsBuilder({G_SHUFFLE_VECTOR, G_CONCAT_VECTORS}).lower();
   getActionDefinitionsBuilder({G_INSERT_VECTOR_ELT, G_EXTRACT_VECTOR_ELT})
       .lower();
   getActionDefinitionsBuilder(G_BITCAST).lowerIf([](const LegalityQuery &Q) {
@@ -148,6 +166,7 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
   getActionDefinitionsBuilder({G_STACKSAVE, G_STACKRESTORE}).legalFor({p0});
 
   getActionDefinitionsBuilder({G_LOAD, G_STORE})
+      .scalarize(0)
       .legalForTypesWithMemDesc({{s8, p0, s8, 1},
                                  {s16, p0, s16, 1},
                                  {p0, p0, p0, 1}})
@@ -178,8 +197,11 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
   // Floating point, in software
   getActionDefinitionsBuilder({G_FADD, G_FSUB, G_FMUL, G_FDIV, G_FREM, G_FPOW,
                                G_FMA})
+      .scalarize(0)
       .libcallFor({s32, s64});
-  getActionDefinitionsBuilder({G_FNEG, G_FABS, G_FCOPYSIGN}).lower();
+  getActionDefinitionsBuilder({G_FNEG, G_FABS, G_FCOPYSIGN})
+      .scalarize(0)
+      .lower();
   // libm's functions, which Clang turns into intrinsics: calls to them
   getActionDefinitionsBuilder(
       {G_FEXP,   G_FEXP2,     G_FEXP10,   G_FLOG,  G_FLOG2,  G_FLOG10,
@@ -187,21 +209,32 @@ R88LegalizerInfo::R88LegalizerInfo(const R88Subtarget &ST) {
        G_FATAN2, G_FSINH,     G_FCOSH,    G_FTANH, G_FCEIL,  G_FFLOOR,
        G_FSQRT,  G_FRINT,     G_FNEARBYINT,        G_FMINNUM, G_FMAXNUM,
        G_INTRINSIC_TRUNC, G_INTRINSIC_ROUND, G_INTRINSIC_ROUNDEVEN})
+      .scalarize(0)
       .libcallFor({s32, s64});
   getActionDefinitionsBuilder({G_FPOWI, G_FLDEXP})
+      .scalarize(0)
       .libcallFor({{s32, s16}, {s64, s16}});
   // isnan() and the like, on the bits
-  getActionDefinitionsBuilder(G_IS_FPCLASS).lower();
+  getActionDefinitionsBuilder(G_IS_FPCLASS)
+      .scalarize(0)
+      .lower();
   getActionDefinitionsBuilder(G_FCMP)
+      .scalarize(0)
       .libcallFor({{s1, s32}, {s1, s64}})
       .clampScalar(0, s1, s1);
-  getActionDefinitionsBuilder(G_FPEXT).libcallFor({{s64, s32}});
-  getActionDefinitionsBuilder(G_FPTRUNC).libcallFor({{s32, s64}});
+  getActionDefinitionsBuilder(G_FPEXT)
+      .scalarize(0)
+      .libcallFor({{s64, s32}});
+  getActionDefinitionsBuilder(G_FPTRUNC)
+      .scalarize(0)
+      .libcallFor({{s32, s64}});
   getActionDefinitionsBuilder({G_FPTOSI, G_FPTOUI})
+      .scalarize(0)
       .libcallFor({{s32, s32}, {s32, s64}, {s64, s32}, {s64, s64}})
       .widenScalarToNextPow2(0)
       .clampScalar(0, s32, s64);
   getActionDefinitionsBuilder({G_SITOFP, G_UITOFP})
+      .scalarize(0)
       .libcallFor({{s32, s32}, {s32, s64}, {s64, s32}, {s64, s64}})
       .widenScalarToNextPow2(1)
       .clampScalar(1, s32, s64);

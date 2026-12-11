@@ -79,9 +79,11 @@ public:
 } // namespace
 
 // The size of a value in bytes (s1 is a byte), if the convention can pass
-// it: one byte, or a whole number of 16-bit words
+// it: one byte, or a whole number of 16-bit words, up to MaxBytes (16 for
+// an argument, an integer vector of eight places; 8 for a result)
 static std::optional<unsigned> valueBytes(ArrayRef<Register> Regs,
-                                          const MachineRegisterInfo &MRI) {
+                                          const MachineRegisterInfo &MRI,
+                                          unsigned MaxBytes = 8) {
   unsigned Bits = 0;
   for (Register R : Regs) {
     unsigned B = MRI.getType(R).getSizeInBits();
@@ -91,7 +93,7 @@ static std::optional<unsigned> valueBytes(ArrayRef<Register> Regs,
       return std::nullopt;
     Bits += B;
   }
-  if (Bits == 8 || (Bits && Bits % 16 == 0 && Bits <= 64))
+  if (Bits == 8 || (Bits && Bits % 16 == 0 && Bits <= MaxBytes * 8))
     return Bits / 8;
   return std::nullopt;
 }
@@ -205,7 +207,7 @@ bool R88CallLowering::lowerFormalArguments(MachineIRBuilder &B,
       continue;
     if (Arg.hasByValAttr() || Arg.hasInAllocaAttr())
       return false;
-    std::optional<unsigned> Bytes = valueBytes(Regs, MRI);
+    std::optional<unsigned> Bytes = valueBytes(Regs, MRI, 16);
     if (!Bytes)
       return false;
     Assignment A = As.assign(*Bytes, false);
@@ -277,7 +279,7 @@ bool R88CallLowering::lowerCall(MachineIRBuilder &B,
     for (const ISD::ArgFlagsTy &Fl : Arg.Flags)
       if (Fl.isByVal() || Fl.isInAlloca())
         return false;
-    std::optional<unsigned> Bytes = valueBytes(Arg.Regs, MRI);
+    std::optional<unsigned> Bytes = valueBytes(Arg.Regs, MRI, 16);
     if (!Bytes)
       return false;
     Assigned.push_back(As.assign(*Bytes, I >= NumFixed));

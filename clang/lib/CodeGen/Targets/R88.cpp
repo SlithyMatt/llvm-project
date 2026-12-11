@@ -9,6 +9,8 @@
 // How C values are passed (r88-backends' docs/ABI.md 3). The backend gives
 // scalars their places; here, structs, unions and complex values become
 // integers when they are small, and are passed by reference when not.
+// Vectors are integers of their size when they hold integers and are 1, 2,
+// 4, 8 or 16 bytes, as GCC gives them integer modes; others are structs.
 //
 //===----------------------------------------------------------------------===//
 
@@ -25,7 +27,17 @@ public:
   R88ABIInfo(CodeGenTypes &CGT) : DefaultABIInfo(CGT) {}
 
   bool isAggregate(QualType Ty) const {
-    return isAggregateTypeForABI(Ty) || Ty->isAnyComplexType();
+    return isAggregateTypeForABI(Ty) || Ty->isAnyComplexType() ||
+           (Ty->isVectorType() && !isIntegerVector(Ty));
+  }
+
+  // A vector that is passed as an integer of its size
+  bool isIntegerVector(QualType Ty) const {
+    const auto *VT = Ty->getAs<VectorType>();
+    if (!VT || !VT->getElementType()->isIntegerType())
+      return false;
+    uint64_t Bits = getContext().getTypeSize(Ty);
+    return Bits % 8 == 0 && Bits <= 128 && llvm::isPowerOf2_64(Bits);
   }
 
   llvm::Type *intOfBytes(uint64_t Bytes) const {
@@ -36,6 +48,14 @@ public:
   ABIArgInfo classifyReturnType(QualType Ty) const {
     if (Ty->isVoidType())
       return ABIArgInfo::getIgnore();
+    // Results of up to 8 bytes are in registers (ABI.md 3.3)
+    if (isIntegerVector(Ty)) {
+      uint64_t Bytes = getContext().getTypeSize(Ty) / 8;
+      if (Bytes <= 8)
+        return ABIArgInfo::getDirect(intOfBytes(Bytes));
+      return getNaturalAlignIndirect(Ty, getDataLayout().getAllocaAddrSpace(),
+                                     /*ByVal=*/false);
+    }
     if (!isAggregate(Ty))
       return classifyScalar(Ty);
     if (isEmptyRecord(getContext(), Ty, true))
@@ -50,6 +70,9 @@ public:
   // Structs of 1 or 2 bytes are integers; larger ones are copied by the
   // caller and passed by reference
   ABIArgInfo classifyArgumentType(QualType Ty) const {
+    if (isIntegerVector(Ty))
+      return ABIArgInfo::getDirect(
+          intOfBytes(getContext().getTypeSize(Ty) / 8));
     if (!isAggregate(Ty))
       return classifyScalar(Ty);
     uint64_t Bytes = getContext().getTypeSize(Ty) / 8;
