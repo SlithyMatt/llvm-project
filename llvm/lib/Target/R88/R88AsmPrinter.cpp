@@ -148,6 +148,7 @@ private:
   bool isLive(MCRegister R) const;
   void save(bool A, bool BC);
   void restore(bool A, bool BC);
+  void adjustCFA(int Bytes);
   struct Scratch {
     R88AsmPrinter &P;
     bool A, BC;
@@ -362,6 +363,13 @@ bool R88AsmPrinter::isLive(MCRegister R) const {
   return false;
 }
 
+// Tell the call-frame information that SP moved down by Bytes, so that a
+// debugger finds this function's frame from a helper called meanwhile
+void R88AsmPrinter::adjustCFA(int Bytes) {
+  if (Bytes && getFunctionCFISectionType(*MF) != CFISection::None)
+    OutStreamer->emitCFIAdjustCfaOffset(Bytes);
+}
+
 void R88AsmPrinter::save(bool A, bool BC) {
   if (BC) {
     emit(R88::PHB);
@@ -372,6 +380,7 @@ void R88AsmPrinter::save(bool A, bool BC) {
     emit(R88::PHA);
     Pushed += 1;
   }
+  adjustCFA(A + 2 * BC);
 }
 
 void R88AsmPrinter::restore(bool A, bool BC) {
@@ -384,6 +393,7 @@ void R88AsmPrinter::restore(bool A, bool BC) {
     emit(R88::PLB);
     Pushed -= 2;
   }
+  adjustCFA(-(A + 2 * BC));
 }
 
 // BC += Off (A is scratch for large offsets)
