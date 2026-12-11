@@ -226,6 +226,46 @@ static bool buildAnyextOrCopy(Register Dst, Register Src,
   return true;
 }
 
+/// Copy \p Src into \p Regs, which all have the same register class, low part
+/// first (high part first if big-endian), as SelectionDAG does: a scalar too
+/// wide for them is truncated and
+/// one too narrow is extended, so an input tied to a narrower or wider output
+/// gets its low part.
+static bool buildCopyToParts(ArrayRef<Register> Regs, Register Src,
+                             MachineIRBuilder &MIRBuilder) {
+  const TargetRegisterInfo *TRI =
+      MIRBuilder.getMF().getSubtarget().getRegisterInfo();
+  MachineRegisterInfo *MRI = MIRBuilder.getMRI();
+  LLT SrcTy = MRI->getType(Src);
+  if (!SrcTy.isValid())
+    return false;
+  unsigned PartSize = TRI->getRegSizeInBits(Regs[0], *MRI);
+  unsigned Size = PartSize * Regs.size();
+  if (SrcTy.getSizeInBits() == Size && Regs.size() == 1) {
+    MIRBuilder.buildCopy(Regs[0], Src);
+    return true;
+  }
+  if (!SrcTy.isScalar()) {
+    if (Regs.size() == 1)
+      return buildAnyextOrCopy(Regs[0], Src, MIRBuilder);
+    LLVM_DEBUG(dbgs() << "Can't split a non-scalar input into registers\n");
+    return false;
+  }
+  if (SrcTy.getSizeInBits() > Size)
+    Src = MIRBuilder.buildTrunc(LLT::scalar(Size), Src).getReg(0);
+  else if (SrcTy.getSizeInBits() < Size)
+    Src = MIRBuilder.buildAnyExt(LLT::scalar(Size), Src).getReg(0);
+  if (Regs.size() == 1) {
+    MIRBuilder.buildCopy(Regs[0], Src);
+    return true;
+  }
+  auto Parts = MIRBuilder.buildUnmerge(LLT::scalar(PartSize), Src);
+  bool BigEndian = MIRBuilder.getDataLayout().isBigEndian();
+  for (unsigned I = 0, E = Regs.size(); I < E; ++I)
+    MIRBuilder.buildCopy(Regs[I], Parts.getReg(BigEndian ? E - 1 - I : I));
+  return true;
+}
+
 bool InlineAsmLowering::lowerInlineAsm(
     MachineIRBuilder &MIRBuilder, const CallBase &Call,
     std::function<ArrayRef<Register>(const Value &Val)> GetOrCreateVRegs)
@@ -402,7 +442,7 @@ bool InlineAsmLowering::lowerInlineAsm(
         unsigned InstFlagIdx = StartIdx;
         for (unsigned i = 0; i < DefIdx; ++i)
           InstFlagIdx += getNumOpRegs(*Inst, InstFlagIdx) + 1;
-        assert(getNumOpRegs(*Inst, InstFlagIdx) == 1 && "Wrong flag");
+        unsigned NumDefRegs = getNumOpRegs(*Inst, InstFlagIdx);
 
         const InlineAsm::Flag MatchedOperandFlag(Inst->getOperand(InstFlagIdx).getImm());
         if (MatchedOperandFlag.isMemKind()) {
@@ -415,12 +455,15 @@ bool InlineAsmLowering::lowerInlineAsm(
           return false;
         }
 
-        // We want to tie input to register in next operand.
+        // We want to tie input to the registers in the next operands.
         unsigned DefRegIdx = InstFlagIdx + 1;
         Register Def = Inst->getOperand(DefRegIdx).getReg();
 
         ArrayRef<Register> SrcRegs = GetOrCreateVRegs(*OpInfo.CallOperandVal);
-        assert(SrcRegs.size() == 1 && "Single register is expected here");
+        if (SrcRegs.size() != 1) {
+          LLVM_DEBUG(dbgs() << "Tied input in more than one vreg\n");
+          return false;
+        }
 
         // We need the tied input to live in the same register class as the def.
         //
@@ -434,18 +477,22 @@ bool InlineAsmLowering::lowerInlineAsm(
                                             ? MRI->getRegClass(Def)
                                             : TRI->getMinimalPhysRegClass(Def);
 
-        // Materialize `In` in a new vreg that has a register class that matches
-        // the register class of `Def`.
-        Register In = MRI->createVirtualRegister(RC);
-        if (!buildAnyextOrCopy(In, SrcRegs[0], MIRBuilder))
+        // Materialize the input in new vregs that have a register class that
+        // matches the register class of `Def`, one for each of its registers.
+        SmallVector<Register, 4> Ins;
+        for (unsigned I = 0; I < NumDefRegs; ++I)
+          Ins.push_back(MRI->createVirtualRegister(RC));
+        if (!buildCopyToParts(Ins, SrcRegs[0], MIRBuilder))
           return false;
 
-        // Add Flag and input register operand (In) to Inst. Tie In to Def.
-        InlineAsm::Flag UseFlag(InlineAsm::Kind::RegUse, 1);
+        // Add Flag and input register operands to Inst. Tie each to its def.
+        InlineAsm::Flag UseFlag(InlineAsm::Kind::RegUse, NumDefRegs);
         UseFlag.setMatchingOp(DefIdx);
         Inst.addImm(UseFlag);
-        Inst.addReg(In);
-        Inst->tieOperands(DefRegIdx, Inst->getNumOperands() - 1);
+        for (unsigned I = 0; I < NumDefRegs; ++I) {
+          Inst.addReg(Ins[I]);
+          Inst->tieOperands(DefRegIdx + I, Inst->getNumOperands() - 1);
+        }
         break;
       }
 
@@ -551,7 +598,7 @@ bool InlineAsmLowering::lowerInlineAsm(
 
       unsigned NumRegs = OpInfo.Regs.size();
       ArrayRef<Register> SourceRegs = GetOrCreateVRegs(*OpInfo.CallOperandVal);
-      if (NumRegs != 1 || SourceRegs.size() != 1) {
+      if (SourceRegs.size() != 1) {
         LLVM_DEBUG(dbgs() << "Input operands with multiple input registers are "
                              "not supported yet\n");
         return false;
@@ -564,9 +611,10 @@ bool InlineAsmLowering::lowerInlineAsm(
         Flag.setRegClass(RC->getID());
       }
       Inst.addImm(Flag);
-      if (!buildAnyextOrCopy(OpInfo.Regs[0], SourceRegs[0], MIRBuilder))
+      if (!buildCopyToParts(OpInfo.Regs, SourceRegs[0], MIRBuilder))
         return false;
-      Inst.addReg(OpInfo.Regs[0]);
+      for (Register Reg : OpInfo.Regs)
+        Inst.addReg(Reg);
       break;
     }
 
@@ -624,15 +672,39 @@ bool InlineAsmLowering::lowerInlineAsm(
     switch (OpInfo.ConstraintType) {
     case TargetLowering::C_Register:
     case TargetLowering::C_RegisterClass: {
-      if (OpInfo.Regs.size() > 1) {
-        LLVM_DEBUG(dbgs() << "Output operands with multiple defining "
-                             "registers are not supported yet\n");
-        return false;
-      }
-
       Register SrcReg = OpInfo.Regs[0];
       unsigned SrcSize = TRI->getRegSizeInBits(SrcReg, *MRI);
       LLT ResTy = MRI->getType(ResRegs[i]);
+      if (OpInfo.Regs.size() > 1) {
+        // Put the registers together, low part first (high part first if
+        // big-endian)
+        if (!ResTy.isScalar()) {
+          LLVM_DEBUG(dbgs() << "Can't put a non-scalar output together from "
+                               "registers\n");
+          return false;
+        }
+        SmallVector<Register, 4> Parts;
+        for (Register Reg : OpInfo.Regs) {
+          Parts.push_back(
+              MRI->createGenericVirtualRegister(LLT::scalar(SrcSize)));
+          MIRBuilder.buildCopy(Parts.back(), Reg);
+        }
+        if (MF.getDataLayout().isBigEndian())
+          std::reverse(Parts.begin(), Parts.end());
+        unsigned Size = SrcSize * Parts.size();
+        if (ResTy.getSizeInBits() == Size) {
+          MIRBuilder.buildMergeLikeInstr(ResRegs[i], Parts);
+        } else if (ResTy.getSizeInBits() < Size) {
+          MIRBuilder.buildTrunc(
+              ResRegs[i],
+              MIRBuilder.buildMergeLikeInstr(LLT::scalar(Size), Parts));
+        } else {
+          LLVM_DEBUG(dbgs() << "Unhandled output operand with "
+                               "mismatched register size\n");
+          return false;
+        }
+        break;
+      }
       if (ResTy.isScalar() && ResTy.getSizeInBits() < SrcSize) {
         // First copy the non-typed virtual register into a generic virtual
         // register
