@@ -22,6 +22,7 @@
 #include "llvm/CodeGen/GlobalISel/Utils.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstrTypes.h"
 
 #define DEBUG_TYPE "r88-isel"
@@ -64,6 +65,8 @@ private:
   bool selectTrunc(MachineInstr &I) const;
   bool selectMemory(MachineInstr &I) const;
   bool selectBrCond(MachineInstr &I) const;
+  bool fixedAddress(Register R, const GlobalValue *&GV, int64_t &Off) const;
+  bool selectInlineAsm(MachineInstr &I) const;
 };
 
 } // namespace
@@ -248,6 +251,88 @@ bool R88InstructionSelector::selectBrCond(MachineInstr &I) const {
   return finish(build(I, R88::BRNZ).addUse(C).addMBB(Target), I);
 }
 
+// Whether R is a fixed address: GV (or none) plus Off
+bool R88InstructionSelector::fixedAddress(Register R, const GlobalValue *&GV,
+                                          int64_t &Off) const {
+  MachineInstr *D = MRI->getVRegDef(R);
+  if (!D)
+    return false;
+  switch (D->getOpcode()) {
+  case G_GLOBAL_VALUE:
+    GV = D->getOperand(1).getGlobal();
+    Off = D->getOperand(1).getOffset();
+    return true;
+  case G_CONSTANT:
+    GV = nullptr;
+    Off = D->getOperand(1).getCImm()->getZExtValue() & 0xffff;
+    return true;
+  case G_INTTOPTR:
+  case COPY:
+    return D->getOperand(1).getReg().isVirtual() &&
+           fixedAddress(D->getOperand(1).getReg(), GV, Off);
+  case G_PTR_ADD: {
+    std::optional<int64_t> K = constantOf(D->getOperand(2).getReg());
+    if (!K || !fixedAddress(D->getOperand(1).getReg(), GV, Off))
+      return false;
+    Off += *K;
+    if (!GV)
+      Off &= 0xffff;
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
+// Inline asm memory operands (ABI.md 3.5): one at a fixed address becomes
+// that address, which instructions take as an absolute operand; any other
+// is "(bc)", with its address copied to BC, which the asm clobbers. An asm
+// that prints none (an empty one) is left alone.
+bool R88InstructionSelector::selectInlineAsm(MachineInstr &I) const {
+  const char *Asm = I.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+  if (!Asm || !*Asm)
+    return true;
+  Register InBC;
+  for (unsigned Idx = InlineAsm::MIOp_FirstOperand; Idx < I.getNumOperands();) {
+    const MachineOperand &FlagMO = I.getOperand(Idx);
+    if (!FlagMO.isImm())
+      break;
+    InlineAsm::Flag F(FlagMO.getImm());
+    unsigned N = F.getNumOperandRegisters();
+    if (F.isMemKind() && N == 1) {
+      MachineOperand &MO = I.getOperand(Idx + 1);
+      if (MO.isReg() && MO.getReg().isVirtual()) {
+        Register R = MO.getReg();
+        const GlobalValue *GV = nullptr;
+        int64_t Off = 0;
+        if (fixedAddress(R, GV, Off)) {
+          if (GV)
+            MO.ChangeToGA(GV, Off);
+          else
+            MO.ChangeToImmediate(Off);
+        } else {
+          if (InBC && InBC != R)
+            I.emitInlineAsmError("an asm can have only one memory operand "
+                                 "that isn't at a fixed address");
+          else
+            InBC = R;
+          MO.ChangeToRegister(R88::BC, /*isDef=*/false);
+        }
+      }
+    }
+    Idx += N + 1;
+  }
+  if (InBC) {
+    BuildMI(*I.getParent(), I, I.getDebugLoc(), TII.get(COPY), R88::BC)
+        .addReg(InBC);
+    I.addOperand(MachineOperand::CreateReg(R88::BC, /*isDef=*/true,
+                                           /*isImp=*/true, /*isKill=*/false,
+                                           /*isDead=*/true));
+    return constrain(InBC);
+  }
+  return true;
+}
+
 bool R88InstructionSelector::select(MachineInstr &I) {
   MachineFunction &MF = *I.getMF();
   MRI = &MF.getRegInfo();
@@ -255,6 +340,8 @@ bool R88InstructionSelector::select(MachineInstr &I) {
   if (!isPreISelGenericOpcode(I.getOpcode())) {
     if (I.isCopy() || I.isPHI())
       return constrainAll(I);
+    if (I.isInlineAsm())
+      return selectInlineAsm(I);
     return true;
   }
 

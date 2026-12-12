@@ -120,6 +120,8 @@ public:
   void emitInstruction(const MachineInstr *MI) override;
   bool PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
                        const char *ExtraCode, raw_ostream &O) override;
+  bool PrintAsmMemoryOperand(const MachineInstr *MI, unsigned OpNo,
+                             const char *ExtraCode, raw_ostream &O) override;
 
 private:
   // Emitting real instructions
@@ -1516,6 +1518,29 @@ bool R88AsmPrinter::PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
     return false;
   }
   return AsmPrinter::PrintAsmOperand(MI, OpNo, ExtraCode, O);
+}
+
+// An inline asm memory operand (ABI.md 3.5): a fixed address, or (bc)
+bool R88AsmPrinter::PrintAsmMemoryOperand(const MachineInstr *MI,
+                                          unsigned OpNo,
+                                          const char *ExtraCode,
+                                          raw_ostream &O) {
+  if (ExtraCode && ExtraCode[0])
+    return true;
+  const MachineOperand &MO = MI->getOperand(OpNo);
+  if (MO.isReg() && MO.getReg() == R88::BC) {
+    O << "(bc)";
+    return false;
+  }
+  if (MO.isGlobal()) {
+    PrintSymbolOperand(MO, O);
+    return false;
+  }
+  if (MO.isImm()) {
+    O << MO.getImm();
+    return false;
+  }
+  return true;
 }
 
 char R88AsmPrinter::ID = 0;
