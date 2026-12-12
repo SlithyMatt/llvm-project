@@ -13,6 +13,7 @@
 
 #include "llvm/CodeGen/GlobalISel/InlineAsmLowering.h"
 #include "llvm/CodeGen/GlobalISel/MachineIRBuilder.h"
+#include "llvm/CodeGen/LowLevelTypeUtils.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
@@ -45,6 +46,9 @@ public:
   /// Regs - If this is a register or register class operand, this
   /// contains the set of assigned registers corresponding to the operand.
   SmallVector<Register, 1> Regs;
+
+  /// IndirectType - For an indirect operand, the type of the value in memory.
+  llvm::Type *IndirectType = nullptr;
 
   explicit GISelAsmOperandInfo(const TargetLowering::AsmOperandInfo &Info)
       : TargetLowering::AsmOperandInfo(Info) {}
@@ -308,10 +312,12 @@ bool InlineAsmLowering::lowerInlineAsm(
       if (OpInfo.isIndirect) {
         OpTy = Call.getParamElementType(ArgNo);
         assert(OpTy && "Indirect operand must have elementtype attribute");
+        OpInfo.IndirectType = OpTy;
       }
 
-      // FIXME: Support aggregate input operands
-      if (!OpTy->isSingleValueType()) {
+      // FIXME: Support aggregate input operands. An indirect one is only
+      // ever its address.
+      if (!OpTy->isSingleValueType() && !OpInfo.isIndirect) {
         LLVM_DEBUG(
             dbgs() << "Aggregate input operands are not supported yet\n");
         return false;
@@ -395,6 +401,16 @@ bool InlineAsmLowering::lowerInlineAsm(
         assert(OpInfo.ConstraintType == TargetLowering::C_Register ||
                OpInfo.ConstraintType == TargetLowering::C_RegisterClass ||
                OpInfo.ConstraintType == TargetLowering::C_Other);
+
+        // An indirect output in a register is stored to its address after
+        // the asm.
+        if (OpInfo.isIndirect &&
+            (!OpInfo.IndirectType->isSingleValueType() ||
+             GetOrCreateVRegs(*OpInfo.CallOperandVal).size() != 1)) {
+          LLVM_DEBUG(dbgs() << "Can't put an aggregate indirect output in a "
+                               "register\n");
+          return false;
+        }
 
         // Find a register that we can use.
         if (OpInfo.Regs.empty()) {
@@ -656,15 +672,27 @@ bool InlineAsmLowering::lowerInlineAsm(
   // All inputs are handled, insert the instruction now
   MIRBuilder.insertInstr(Inst);
 
-  // Finally, copy the output operands into the output registers
-  ArrayRef<Register> ResRegs = GetOrCreateVRegs(Call);
-  if (ResRegs.size() != OutputOperands.size()) {
+  // Finally, copy the output operands into the output registers, or store
+  // them to their addresses if they are indirect
+  ArrayRef<Register> ResRegs;
+  if (!Call.getType()->isVoidTy())
+    ResRegs = GetOrCreateVRegs(Call);
+  unsigned NumDirect = 0;
+  for (const GISelAsmOperandInfo &OpInfo : OutputOperands)
+    NumDirect += !OpInfo.isIndirect;
+  if (ResRegs.size() != NumDirect) {
     LLVM_DEBUG(dbgs() << "Expected the number of output registers to match the "
                          "number of destination registers\n");
     return false;
   }
-  for (unsigned int i = 0, e = ResRegs.size(); i < e; i++) {
-    GISelAsmOperandInfo &OpInfo = OutputOperands[i];
+  unsigned ResIdx = 0;
+  for (GISelAsmOperandInfo &OpInfo : OutputOperands) {
+    Register ResReg;
+    if (OpInfo.isIndirect)
+      ResReg = MRI->createGenericVirtualRegister(
+          getLLTForType(*OpInfo.IndirectType, DL));
+    else
+      ResReg = ResRegs[ResIdx++];
 
     if (OpInfo.Regs.empty())
       continue;
@@ -674,7 +702,7 @@ bool InlineAsmLowering::lowerInlineAsm(
     case TargetLowering::C_RegisterClass: {
       Register SrcReg = OpInfo.Regs[0];
       unsigned SrcSize = TRI->getRegSizeInBits(SrcReg, *MRI);
-      LLT ResTy = MRI->getType(ResRegs[i]);
+      LLT ResTy = MRI->getType(ResReg);
       if (OpInfo.Regs.size() > 1) {
         // Put the registers together, low part first (high part first if
         // big-endian)
@@ -693,10 +721,10 @@ bool InlineAsmLowering::lowerInlineAsm(
           std::reverse(Parts.begin(), Parts.end());
         unsigned Size = SrcSize * Parts.size();
         if (ResTy.getSizeInBits() == Size) {
-          MIRBuilder.buildMergeLikeInstr(ResRegs[i], Parts);
+          MIRBuilder.buildMergeLikeInstr(ResReg, Parts);
         } else if (ResTy.getSizeInBits() < Size) {
           MIRBuilder.buildTrunc(
-              ResRegs[i],
+              ResReg,
               MIRBuilder.buildMergeLikeInstr(LLT::scalar(Size), Parts));
         } else {
           LLVM_DEBUG(dbgs() << "Unhandled output operand with "
@@ -712,9 +740,9 @@ bool InlineAsmLowering::lowerInlineAsm(
             MRI->createGenericVirtualRegister(LLT::scalar(SrcSize));
         MIRBuilder.buildCopy(Tmp1Reg, SrcReg);
         // Need to truncate the result of the register
-        MIRBuilder.buildTrunc(ResRegs[i], Tmp1Reg);
+        MIRBuilder.buildTrunc(ResReg, Tmp1Reg);
       } else if (ResTy.getSizeInBits() == SrcSize) {
-        MIRBuilder.buildCopy(ResRegs[i], SrcReg);
+        MIRBuilder.buildCopy(ResReg, SrcReg);
       } else {
         LLVM_DEBUG(dbgs() << "Unhandled output operand with "
                              "mismatched register size\n");
@@ -735,6 +763,13 @@ bool InlineAsmLowering::lowerInlineAsm(
     case TargetLowering::C_Unknown:
       LLVM_DEBUG(dbgs() << "Unexpected unknown constraint\n");
       return false;
+    }
+
+    if (OpInfo.isIndirect) {
+      Type *Ty = OpInfo.IndirectType;
+      MIRBuilder.buildStore(ResReg, GetOrCreateVRegs(*OpInfo.CallOperandVal)[0],
+                            MachinePointerInfo(OpInfo.CallOperandVal),
+                            DL.getABITypeAlign(Ty));
     }
   }
 
