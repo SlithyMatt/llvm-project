@@ -184,6 +184,9 @@ private:
   void shift(const MachineInstr &MI, bool Wide, bool Variable);
   void adjustSP(int64_t N);
   void frameAccess(const MachineInstr &MI);
+  void frameAccess(const MachineInstr &MI, const MachineOperand &V);
+  void frameAccessBC(const MachineInstr &MI, MCRegister V, bool Load,
+                     bool Wide);
 };
 
 } // namespace
@@ -865,6 +868,88 @@ static cl::opt<bool>
 // __r88_ldf and the like when a call is shorter. They take the slot's
 // offset plus what they push, at most 255.
 void R88AsmPrinter::frameAccess(const MachineInstr &MI) {
+  // DD and EE (spilled at -O0 from an asm's "x" operand), which have no
+  // byte access: exchanged into BC around the access
+  const MachineOperand &V = MI.getOperand(0);
+  if (V.getReg() == R88::DD || V.getReg() == R88::EE) {
+    unsigned X = V.getReg() == R88::DD ? R88::EXD : R88::EXE;
+    MachineOperand BC = MachineOperand::CreateReg(R88::BC, V.isDef());
+    emit(X);
+    frameAccess(MI, BC);
+    emit(X);
+    return;
+  }
+  frameAccess(MI, V);
+}
+
+// A dynamic frame access whose value is in BC, B or C, which the access
+// points at the slot: the value (and A) wait on the stack meanwhile
+void R88AsmPrinter::frameAccessBC(const MachineInstr &MI, MCRegister V,
+                                  bool Load, bool Wide) {
+  bool FromFP = MI.getOperand(1).isReg();
+  int64_t Slot = MI.getOperand(2).getImm();
+  if (!FromFP)
+    Slot += MI.getOperand(1).getImm();
+  auto Point = [&] {
+    if (FromFP)
+      pointBCAtFP(Slot);
+    else
+      pointBCAtStack(Slot);
+  };
+  auto Push = [&](unsigned Opc) {
+    emit(Opc);
+    ++Pushed;
+  };
+  auto Pull = [&](unsigned Opc) {
+    emit(Opc);
+    --Pushed;
+  };
+  Push(R88::PHA);
+  if (!Load) {
+    // The value to store, and BC to restore
+    Push(R88::PHB);
+    Push(R88::PHC);
+    if (Wide) {
+      Push(R88::PHB);
+      Push(R88::PHC);
+    } else {
+      emit(V == R88::B ? R88::LDA_B : R88::LDA_C);
+      Push(R88::PHA);
+    }
+    Point();
+    Pull(R88::PLA);
+    emit(R88::STA_IBC);
+    if (Wide) {
+      emit(R88::INC_BC);
+      Pull(R88::PLA);
+      emit(R88::STA_IBC);
+    }
+    Pull(R88::PLC);
+    Pull(R88::PLB);
+  } else if (Wide) {
+    Point();
+    emit(R88::LDA_IBC);
+    Push(R88::PHA);
+    emit(R88::INC_BC);
+    emit(R88::LDA_IBC);
+    emit(R88::LDB_A);
+    Pull(R88::PLA);
+    emit(R88::LDC_A);
+  } else {
+    // The other byte of BC is kept
+    Push(R88::PHB);
+    Push(R88::PHC);
+    Point();
+    emit(R88::LDA_IBC);
+    Pull(R88::PLC);
+    Pull(R88::PLB);
+    emit(V == R88::B ? R88::LDB_A : R88::LDC_A);
+  }
+  Pull(R88::PLA);
+}
+
+void R88AsmPrinter::frameAccess(const MachineInstr &MI,
+                                const MachineOperand &V) {
   unsigned Opc = MI.getOpcode();
   bool Static = Opc == R88::LD8FS || Opc == R88::LD16FS ||
                 Opc == R88::ST8FS || Opc == R88::ST16FS;
@@ -873,7 +958,6 @@ void R88AsmPrinter::frameAccess(const MachineInstr &MI) {
   bool Wide = Opc == R88::LD16F || Opc == R88::ST16F ||
               Opc == R88::LD16FS || Opc == R88::ST16FS;
   // The value, then the slot and the offset in it
-  const MachineOperand &V = MI.getOperand(0);
   int64_t Slot = MI.getOperand(2).getImm();
   if (Static) {
     Scratch Sc(*this, true, false);
@@ -889,6 +973,8 @@ void R88AsmPrinter::frameAccess(const MachineInstr &MI) {
     }
     return;
   }
+  if (V.getReg() == R88::BC || V.getReg() == R88::B || V.getReg() == R88::C)
+    return frameAccessBC(MI, V.getReg(), Load, Wide);
   Scratch Sc(*this, true, true);
   bool FromFP = MI.getOperand(1).isReg();
   if (!FromFP)
@@ -1506,6 +1592,11 @@ bool R88AsmPrinter::PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
     return AsmPrinter::PrintAsmOperand(MI, OpNo, ExtraCode, O);
   const MachineOperand &MO = MI->getOperand(OpNo);
   if (MO.isReg()) {
+    // DD and EE ("x"), which have no byte access, by name
+    if (MO.getReg() == R88::DD || MO.getReg() == R88::EE) {
+      O << StringRef(R88InstPrinter::getRegisterName(MO.getReg())).lower();
+      return false;
+    }
     Byte B = regByte(MO.getReg(), 0);
     if (B.K == Byte::Mem)
       MAI.printExpr(O, *B.E);

@@ -28,6 +28,8 @@ TargetLowering::ConstraintType
 R88TargetLowering::getConstraintType(StringRef Constraint) const {
   if (Constraint == "a")
     return C_Register;
+  if (Constraint == "x")
+    return C_RegisterClass;
   return TargetLowering::getConstraintType(Constraint);
 }
 
@@ -40,5 +42,13 @@ R88TargetLowering::getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
                                        : &R88::Imag16RegClass};
   if (Constraint == "a")
     return {R88::A, &R88::GR8RegClass};
+  // BC, DD or EE; a byte in C, as GCC has it (DD's and EE's low bytes
+  // aren't operands)
+  if (Constraint == "x")
+    return VT.getSizeInBits() <= 8
+               ? std::pair<unsigned, const TargetRegisterClass *>(
+                     R88::C, &R88::GR8RegClass)
+               : std::pair<unsigned, const TargetRegisterClass *>(
+                     0, &R88::GR16RegClass);
   return TargetLowering::getRegForInlineAsmConstraint(TRI, Constraint, VT);
 }

@@ -60,9 +60,18 @@ public:
     return {};
   }
 
+  // As in GCC: "a" is A, "x" is BC, DD or EE (C for a byte), and "r" is a
+  // pseudo-register
   bool validateAsmConstraint(const char *&Name,
                              TargetInfo::ConstraintInfo &Info) const override {
-    return false;
+    switch (*Name) {
+    case 'a':
+    case 'x':
+      Info.setAllowsRegister();
+      return true;
+    default:
+      return false;
+    }
   }
 
   std::string_view getClobbers() const override { return ""; }
